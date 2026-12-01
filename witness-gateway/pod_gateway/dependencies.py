@@ -42,9 +42,11 @@ def worker_spec(settings: Settings, inputs: RoundInputs | None = None) -> PodSpe
         environment["DINOV3_REVISION"] = settings.embedding_revision
         if settings.hf_token is not None:
             environment["HF_TOKEN"] = settings.hf_token.get_secret_value()
+    cpu_id, *fallback_cpu_ids = settings.worker_cpu_choices
     return PodSpec(
         settings.image,
-        cpu_id=settings.worker_cpu_id,
+        cpu_id=cpu_id,
+        fallback_cpu_id=fallback_cpu_ids[0] if fallback_cpu_ids else None,
         vcpu_count=settings.worker_vcpu_count,
         disk_gb=settings.worker_disk_gb,
         env=environment,
@@ -83,6 +85,7 @@ def gateway_spec(settings: Settings) -> PodSpec:
         "WITNESS_ROUND_REFRESH_SECONDS",
         "WITNESS_ROUND_POLICY_SECONDS",
         "WITNESS_CPU_ID",
+        "WITNESS_CPU_IDS",
         "WITNESS_VCPU",
         "WITNESS_DISK_GB",
         "WITNESS_DATA_CENTERS",

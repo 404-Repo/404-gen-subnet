@@ -18,7 +18,7 @@ from pod_gateway.membership import Membership
 from pod_gateway.settings import GatewaySettings, Settings
 from pydantic import SecretStr
 from subnet_common.witness.auth import Authenticator, AuthRejected
-from subnet_common.witness.models import Scope
+from subnet_common.witness.models import PodSpec, Scope
 from subnet_common.witness.pricing import PricingStore
 from support import MemoryState
 from test_recording import PRICING
@@ -103,12 +103,70 @@ def test_private_registry_can_launch_both_pod_roles(values: dict[str, object]) -
 
 
 def test_location_preferences_apply_to_both_pod_roles(values: dict[str, object]) -> None:
-    values["WITNESS_DATA_CENTERS"] = "EU-CZ-1,EU-RO-1"
+    values["WITNESS_DATA_CENTERS"] = "EU-CZ-1, EU-RO-1"
     settings = Settings.model_validate(values)
     scope = Scope("test", "test-1", settings.gateway_owner_hotkey)
     for build in (worker_spec, gateway_spec):
         body = build(settings).body(scope, "00000000-0000-4000-8000-000000000001")
         assert body["dataCenterIds"] == ["EU-CZ-1", "EU-RO-1"]
+
+
+def test_worker_defaults_use_four_vcpus_on_cpu3c_then_cpu5c(values: dict[str, object]) -> None:
+    settings = Settings.model_validate(values)
+    assert [(option.cpu_id, option.vcpu_count) for option in worker_spec(settings).cpu_options()] == [
+        ("cpu3c", 4), ("cpu5c", 4),
+    ]
+    assert gateway_spec(settings).vcpu_count == 2
+    legacy = Settings.model_validate({**values, "WITNESS_CPU_ID": "cpu3c", "WITNESS_VCPU": "8"})
+    assert [(option.cpu_id, option.vcpu_count) for option in worker_spec(legacy).cpu_options()] == [("cpu3c", 8)]
+
+
+def test_worker_placement_preferences_survive_gateway_revival(
+    values: dict[str, object], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pod_gateway.__main__ import main
+
+    settings = Settings.model_validate({
+        **values,
+        "WITNESS_CPU_ID": "cpu3g",
+        "WITNESS_CPU_IDS": "cpu5c, cpu3c",
+        "WITNESS_DATA_CENTERS": "EU-RO-1, EUR-IS-1",
+        "WITNESS_VCPU": "4",
+    })
+    gateway = gateway_spec(settings)
+    for name, value in {
+        **gateway.env,
+        "WITNESS_DEPLOYMENT": settings.deployment,
+        "WITNESS_START_ID": "00000000-0000-4000-8000-000000000001",
+        "RUNPOD_POD_ID": "fixture-gateway",
+    }.items():
+        monkeypatch.setenv(name, value)
+    run_gateway = Mock()
+    monkeypatch.setattr(sys, "argv", ["pod_gateway", "gateway"])
+    monkeypatch.setattr("pod_gateway.dependencies.create_tls_context", Mock())
+    monkeypatch.setattr("pod_gateway.main.run", run_gateway)
+    main()
+    run_gateway.assert_called_once()
+    revived_worker: PodSpec = run_gateway.call_args.args[1]
+    assert [
+        (option.cpu_id, option.vcpu_count, option.data_centers)
+        for option in revived_worker.cpu_options()
+    ] == [
+        ("cpu5c", 4, ("EU-RO-1", "EUR-IS-1")),
+        ("cpu3c", 4, ("EU-RO-1", "EUR-IS-1")),
+    ]
+    assert gateway.cpu_id == "cpu3c" and gateway.fallback_cpu_id is None
+
+
+@pytest.mark.parametrize("flavors", ["", "cpu3c,", "cpu3c,cpu3c"])
+def test_worker_cpu_choices_require_valid_distinct_flavors(values: dict[str, object], flavors: str) -> None:
+    with pytest.raises(ValueError, match="Invalid CPU flavor"):
+        worker_spec(Settings.model_validate({**values, "WITNESS_CPU_IDS": flavors}))
+
+
+def test_worker_cpu_choices_allow_one_fallback(values: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="WITNESS_CPU_IDS"):
+        Settings.model_validate({**values, "WITNESS_CPU_IDS": "cpu3c,cpu5c,cpu3g"})
 
 
 def test_gateway_admission_settings_are_bounded_and_forwarded(values: dict[str, object]) -> None:

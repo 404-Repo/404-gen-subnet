@@ -13,7 +13,7 @@ import openai
 import pytest
 from subnet_common.competition.generations import GenerationResult
 from subnet_common.witness.auth import AuthRejected
-from subnet_common.witness.models import PodSpec, Scope
+from subnet_common.witness.models import Pod, PodSpec, Scope, object_dict
 from subnet_common.witness.rounds import PromptImage, RoundInputs
 from subnet_common.witness.state import Snapshot, StateConflict, WriteUncertain
 from test_artifacts import SOURCE, client, enable
@@ -251,6 +251,64 @@ def test_queued_gateway_allocation_cannot_create_after_the_round_closes(
                 fixture.gateway._advance(fixture.scope, pending)
             assert fixture.provider.creates == 0
             assert fixture.gateway.queue.pending(fixture.scope) is not None
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("already_paused", [False, True])
+def test_cpu_fallback_respects_a_round_pause(already_paused: bool) -> None:
+    from pod_gateway.runpod import CreateCapacityUnavailable
+    from support import MemoryState, Provider
+    from test_gateway_limits import FIRST, KEYS, SECOND, coordinator
+
+    async def scenario() -> None:
+        state, clock = MemoryState(), [1000.0]
+        competition = Competition(publication(number=1), state=state)
+        loop = asyncio.get_running_loop()
+        attempts: list[tuple[object, object]] = []
+
+        async def pause() -> None:
+            competition.source.publish(publication(number=1, stage="paused"))
+            await competition.controller.refresh()
+
+        class BusyPrimary(Provider):
+            reject_primary = False
+
+            def create(self, body: dict[str, object]) -> Pod:
+                cpu = object_dict(body["cpu"])["id"]
+                attempts.append((cpu, object_dict(body["env"])["WITNESS_ROUND_END"]))
+                if self.reject_primary and cpu == "cpu3c":
+                    if not already_paused:
+                        asyncio.run_coroutine_threadsafe(pause(), loop).result(timeout=5)
+                    raise CreateCapacityUnavailable("No capacity", status=400)
+                return super().create(body)
+
+        provider = BusyPrimary()
+        await competition.controller.refresh()
+        async with coordinator(provider, state, clock) as gateway:
+            spec = replace(gateway.allocator.spec, vcpu_count=4, fallback_cpu_id="cpu5c")
+            gateway.rounds = competition.controller
+            gateway.spec_for_round = lambda inputs: replace(
+                spec, env={"WITNESS_ROUND_INPUTS": inputs.model_dump_json()},
+            )
+            await gateway.round_changed()
+            scope = gateway.scope(KEYS[0].ss58_address)
+            if already_paused:
+                gateway.queue.enqueue(scope, FIRST, None)
+                await gateway._step()
+                provider.delete(next(iter(provider.pods)))
+                gateway._publish(provider.list())
+                await pause()
+                await gateway.round_changed()
+                clock[0] += 31
+                attempts.clear()
+            provider.reject_primary = True
+            gateway.queue.enqueue(scope, SECOND if already_paused else FIRST, FIRST if already_paused else None)
+            await gateway._step()
+            attempt = gateway.queue.attempt(scope)
+            assert attempt is not None and attempt.rejected == (not already_paused)
+            assert gateway.queue.pending(scope) is None
+            assert attempts == ([("cpu3c", "0"), ("cpu5c", "0")] if already_paused else [("cpu3c", "")])
+
     asyncio.run(scenario())
 
 

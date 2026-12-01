@@ -6,6 +6,8 @@ from dataclasses import replace
 
 import httpx
 import pytest
+from pod_gateway.control import DrainControl
+from pod_gateway.lifecycle import Allocator
 from pod_gateway.runpod import (
     CreateRejected,
     CreateUnknown,
@@ -49,6 +51,66 @@ def test_cpu_create_uses_v2_and_returns_no_secrets() -> None:
     assert set(pod.markers) == set(MARKERS)
     assert "hidden-operator-key" not in repr(pod)
     assert "offline-runpod-key" not in repr(pod)
+
+
+@pytest.mark.parametrize(("replies", "phase"), [
+    (("created",), "allocated"),
+    (("capacity", "created"), "allocated"),
+    (("capacity", "capacity"), "rejected"),
+    (("invalid",), "rejected"),
+    (("rate_limit",), "rejected"),
+    (("timeout",), "creating"),
+    (("capacity", "timeout"), "creating"),
+])
+def test_worker_cpu_attempts_use_all_data_centers_and_only_fall_back_on_capacity(
+    replies: tuple[str, ...], phase: str,
+) -> None:
+    spec = replace(SPEC, vcpu_count=4, data_centers=("EU-CZ-1", "EU-RO-1"), fallback_cpu_id="cpu5c")
+    posts: list[dict[str, object]] = []
+    pod: dict[str, object] | None = None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal pod
+        if request.method == "POST":
+            body = object_dict(json.loads(request.content))
+            posts.append(body)
+            reply = replies[len(posts) - 1]
+            if reply == "timeout":
+                raise httpx.ReadTimeout("Lost create response", request=request)
+            if reply == "capacity":
+                return httpx.Response(400, json={
+                    "detail": "There are no longer any instances available with the requested specifications. "
+                    "Please refresh and try again.",
+                })
+            if reply == "invalid":
+                return httpx.Response(400, json={"detail": "Invalid container settings"})
+            if reply == "rate_limit":
+                return httpx.Response(429, headers={"Retry-After": "0"})
+            pod = {**body, "id": "cpu-pod", "status": "RUNNING"}
+            return httpx.Response(201, json=pod)
+        if request.url.path == "/v2/pods":
+            return httpx.Response(200, json={
+                "pods": [] if pod is None else [pod],
+                "pagination": {"hasNextPage": False},
+            })
+        assert pod is not None
+        if request.method == "PATCH":
+            pod.update(json.loads(request.content))
+        return httpx.Response(200, json=pod)
+
+    allocator = Allocator(client(handler), DrainControl(), spec)
+    session = allocator.acquire(SCOPE, START)
+    assert session.phase == phase
+    assert allocator.acquire(SCOPE, START) == session
+    assert [body["cpu"] for body in posts] == [
+        {"id": flavor, "vcpuCount": 4} for flavor in ("cpu3c", "cpu5c")[:len(replies)]
+    ]
+    assert all(body["dataCenterIds"] == ["EU-CZ-1", "EU-RO-1"] for body in posts)
+    envs = [object_dict(body["env"]) for body in posts]
+    assert all(env["WITNESS_START_ID"] == START for env in envs)
+    assert session.spec_hash == envs[-1]["WITNESS_POD_SPEC"]
+    if len(envs) == 2:
+        assert envs[0]["WITNESS_POD_SPEC"] != envs[1]["WITNESS_POD_SPEC"]
 
 
 def test_display_name_truncates_labels_and_preserves_full_ownership_metadata() -> None:

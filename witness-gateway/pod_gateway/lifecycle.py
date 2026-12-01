@@ -8,11 +8,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Protocol
 
+from subnet_common.witness.auth import AuthRejected
 from subnet_common.witness.models import Pod, PodSpec, Scope, Session, identifier
 from subnet_common.witness.selection import Selection
 
 from .admission import Admission
-from .runpod import CreateRejected, PodProvider, ProviderUnavailable
+from .runpod import CreateCapacityUnavailable, CreateRejected, PodProvider, ProviderUnavailable
 
 
 class AllocationConflict(RuntimeError):
@@ -60,6 +61,7 @@ class Allocator:
         self.lock = threading.RLock()
         self.operations: dict[Scope, Operation] = {}
         self.before_create: Callable[[Scope, str], None] | None = None
+        self.before_cpu_fallback: Callable[[Scope, PodSpec], None] | None = None
         self.pending_creates: Callable[[], set[tuple[Scope, str]]] | None = None
 
     @staticmethod
@@ -214,10 +216,7 @@ class Allocator:
         if winner.lifecycle == "pending":
             if blocked:
                 return winner.session()
-            if (
-                winner.image != self.spec.image
-                or winner.markers["WITNESS_POD_SPEC"] != self.spec.fingerprint
-            ):
+            if not self.spec.matches(winner.image, winner.markers["WITNESS_POD_SPEC"]):
                 return self.retire(scope, winner.markers["WITNESS_START_ID"], winner.id)
             if self.selection is not None:
                 self.selection.update(winner, active=True)
@@ -268,7 +267,7 @@ class Allocator:
                 session = existing.session()
                 if (
                     session.replaces != replaces
-                    or session.spec_hash != self.spec.fingerprint
+                    or not self.spec.matches(session.image, session.spec_hash)
                 ):
                     raise AllocationConflict("Connection ID has different parameters")
                 self._reconcile(scope, inventory)
@@ -277,7 +276,7 @@ class Allocator:
             if operation is not None and operation.session.start_id == start_id:
                 if (
                     operation.session.replaces != replaces
-                    or operation.session.spec_hash != self.spec.fingerprint
+                    or not self.spec.matches(operation.session.image, operation.session.spec_hash)
                 ):
                     raise AllocationConflict("Connection ID has different parameters")
                 if self.clock() - operation.since >= self.create_grace:
@@ -306,6 +305,30 @@ class Allocator:
             )
             self.operations[scope] = operation
             return self._progress(scope, operation)
+
+    def _create(self, scope: Scope, operation: Operation) -> Pod:
+        options = self.spec.cpu_options()
+        primary = next(options)
+        start_id, replaces = operation.session.start_id, operation.session.replaces
+        operation.session = replace(operation.session, spec_hash=primary.fingerprint)
+        try:
+            return self.provider.create(primary.body(
+                scope, start_id, epoch_ns=operation.epoch_ns, replaces=replaces,
+            ))
+        except CreateCapacityUnavailable as rejection:
+            fallback = next(options, None)
+            if fallback is None:
+                raise
+            if self.before_cpu_fallback is not None:
+                try:
+                    self.before_cpu_fallback(scope, fallback)
+                except (AuthRejected, ProviderUnavailable):
+                    # Preserve the confirmed rejection when the fallback cannot be authorized.
+                    raise rejection from None
+        operation.session = replace(operation.session, spec_hash=fallback.fingerprint)
+        return self.provider.create(fallback.body(
+            scope, start_id, epoch_ns=operation.epoch_ns, replaces=replaces,
+        ))
 
     def _progress(self, scope: Scope, operation: Operation) -> Session:
         inventory = self.provider.list(fresh=True)
@@ -353,14 +376,7 @@ class Allocator:
         operation.submitted = True
         operation.session = replace(operation.session, phase="creating")
         try:
-            pod = self.provider.create(
-                self.spec.body(
-                    scope,
-                    operation.session.start_id,
-                    epoch_ns=operation.epoch_ns,
-                    replaces=operation.session.replaces,
-                )
-            )
+            pod = self._create(scope, operation)
         except CreateRejected as error:
             operation.session = replace(
                 operation.session, phase="rejected", rejection=error.status

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import threading
 import time
+from contextlib import suppress
 from email.utils import parsedate_to_datetime
 from typing import Protocol
 from urllib.parse import quote
@@ -13,6 +14,9 @@ import httpx
 from subnet_common.witness.models import MARKERS, Pod, object_dict, string
 
 API = "https://api.runpod.io/v2"
+NO_CAPACITY = (
+    "There are no longer any instances available with the requested specifications. Please refresh and try again."
+)
 PodList = list[Pod]
 
 
@@ -31,6 +35,10 @@ class CreateUnknown(ProviderUnavailable):
 
 class CreateRejected(ProviderUnavailable):
     """RunPod explicitly rejected the request without creating a Pod."""
+
+
+class CreateCapacityUnavailable(CreateRejected):
+    """RunPod reported that it could not place the requested shape."""
 
 
 class PodProvider(Protocol):
@@ -244,7 +252,13 @@ class RunPodClient:
         except ProviderUnavailable:
             raise CreateUnknown("RunPod creation is unconfirmed") from None
         if response.status_code in (400, 401, 403, 404, 422, 429):
-            raise CreateRejected(
+            rejection = CreateRejected
+            if response.status_code == 400:
+                # This known response is safe to classify. Never retain or echo its body.
+                with suppress(ProviderUnavailable):
+                    if self._object(response).get("detail") == NO_CAPACITY:
+                        rejection = CreateCapacityUnavailable
+            raise rejection(
                 "RunPod rejected Pod creation",
                 status=response.status_code,
                 retry_after=response.headers.get("Retry-After"),

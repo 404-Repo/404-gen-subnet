@@ -6,10 +6,11 @@ import hashlib
 import json
 import re
 import uuid
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Literal, cast
+
 
 Phase = Literal[
     "queued", "draining", "creating", "allocated", "retiring", "rejected", "lost", "retired"
@@ -89,11 +90,15 @@ class PodSpec:
     env: Mapping[str, str] = field(default_factory=dict, repr=False)
     capability_secret: bytes | None = field(default=None, repr=False)
     registry: str | None = None
+    fallback_cpu_id: str | None = None
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9_./:-]+@sha256:[0-9a-f]{64}", self.image):
             raise ValueError("Witness image must be pinned by SHA256 digest")
-        if not re.fullmatch(r"[a-z0-9-]+", self.cpu_id):
+        if not re.fullmatch(r"[a-z0-9-]+", self.cpu_id) or (
+            self.fallback_cpu_id is not None
+            and (self.fallback_cpu_id == self.cpu_id or not re.fullmatch(r"[a-z0-9-]+", self.fallback_cpu_id))
+        ):
             raise ValueError("Invalid CPU flavor")
         if (
             type(self.vcpu_count) is not int
@@ -128,6 +133,14 @@ class PodSpec:
             raise ValueError("Invalid data center ID")
         object.__setattr__(self, "env", MappingProxyType(dict(self.env)))
         object.__setattr__(self, "data_centers", tuple(self.data_centers))
+
+    def cpu_options(self) -> Iterator[PodSpec]:
+        yield self
+        if self.fallback_cpu_id is not None:
+            yield replace(self, cpu_id=self.fallback_cpu_id, fallback_cpu_id=None)
+
+    def matches(self, image: str, spec_hash: str) -> bool:
+        return image == self.image and any(option.fingerprint == spec_hash for option in self.cpu_options())
 
     def _body(self) -> dict[str, object]:
         body: dict[str, object] = {

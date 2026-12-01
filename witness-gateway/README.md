@@ -224,7 +224,7 @@ host with separate Caddy, cloudflared and revivor services. The supplied
 and Caddy administration port `2020`. Point the test Tunnel at
 `http://127.0.0.1:18052`; retain the production Tunnel configuration.
 
-A small deployment uses `GATEWAY_VCPU=2`, `WITNESS_VCPU=8`,
+A small deployment uses `GATEWAY_VCPU=2`, `WITNESS_VCPU=4`,
 `WITNESS_MAX_PODS=1` and `WITNESS_IDLE_SECONDS=1800`. An idle worker drains after
 30 minutes without work and is deleted only after captures, renders and uploads
 finish. Confirm the owned worker IDs are absent from RunPod when ending a session.
