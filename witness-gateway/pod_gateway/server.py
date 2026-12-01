@@ -62,6 +62,7 @@ class Gateway:
         self.queue = StartQueue(allocator.selection.store, deployment,
                                 interval=create_interval, capacity=max_queue, clock=allocator.clock)
         allocator.before_create = self._authorize_create
+        allocator.before_cpu_fallback = self._authorize_cpu_fallback
         allocator.pending_creates = self.queue.unresolved
         self.request_interval, self.poll_seconds = request_interval, poll_seconds
         self.max_requests, self.refresh_seconds, self.body_timeout = max_requests, refresh_seconds, body_timeout
@@ -93,15 +94,25 @@ class Gateway:
     def _live(self) -> bool:
         return self._loaded and self._fence_ok
 
-    def _authorize_create(self, scope: Scope, start_id: str) -> None:
+    def _check_create_authority(self, scope: Scope) -> None:
         if scope.round != self.round or not self.fence():
             raise AuthRejected("gateway_fenced", 503)
         self.auth.authorize(scope.hotkey)
         self._require_round(scope)
+
+    def _authorize_create(self, scope: Scope, start_id: str) -> None:
+        self._check_create_authority(scope)
         self.queue.authorize(scope, start_id)
         if not self.fence():
             raise AuthRejected("gateway_fenced", 503)
         self._require_round(scope)
+
+    def _authorize_cpu_fallback(self, scope: Scope, spec: PodSpec) -> None:
+        self._check_create_authority(scope)
+        if self.rounds is not None:
+            deadline = self.rounds.round_end
+            if spec.env.get("WITNESS_ROUND_END") != ("" if deadline is None else str(deadline)):
+                raise AuthRejected("round_closed", 403)
 
     def _require_round(self, scope: Scope | None = None) -> None:
         if self.rounds is not None:
@@ -551,8 +562,12 @@ class Gateway:
             # A restarted or uncertain admission can only discover its original create.
             if operation is None or not operation.submitted:
                 inventory = self.allocator.provider.list()
-                if not any(p.matches(scope, Session(entry.start_id, entry.replaces, "creating",
-                           self.allocator.spec.fingerprint, self.allocator.spec.image)) for p in inventory):
+                if not any(
+                    p.scope() == scope
+                    and p.markers["WITNESS_START_ID"] == entry.start_id
+                    and self.allocator.spec.matches(p.image, p.markers["WITNESS_POD_SPEC"])
+                    for p in inventory
+                ):
                     return None
             return self.allocator.reconcile(scope)
         if operation is not None and operation.session.start_id == entry.start_id:

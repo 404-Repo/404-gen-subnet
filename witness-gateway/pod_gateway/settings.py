@@ -53,8 +53,11 @@ class Settings(BaseSettings):
     embedding_revision: str | None = Field(default=None, alias="DINOV3_REVISION", min_length=1)
     hf_token: SecretStr | None = Field(default=None, alias="HF_TOKEN")
     registry: str | None = Field(default=None, alias="WITNESS_REGISTRY")
-    worker_cpu_id: str = Field(default="cpu3c", alias="WITNESS_CPU_ID")
-    worker_vcpu_count: int = Field(default=2, alias="WITNESS_VCPU")
+    worker_cpu_id: str | None = Field(default=None, alias="WITNESS_CPU_ID")
+    worker_cpu_ids: Annotated[tuple[str, ...] | None, NoDecode] = Field(
+        default=None, min_length=1, max_length=2, alias="WITNESS_CPU_IDS",
+    )
+    worker_vcpu_count: int = Field(default=4, alias="WITNESS_VCPU")
     worker_disk_gb: int = Field(default=10, alias="WITNESS_DISK_GB")
     data_centers: Annotated[tuple[str, ...], NoDecode] = Field(default=(), alias="WITNESS_DATA_CENTERS")
     gateway_image: str = Field(..., alias="WITNESS_GATEWAY_IMAGE", min_length=1)
@@ -93,7 +96,7 @@ class Settings(BaseSettings):
                     environment[alias] = data[alias]
                 elif isinstance(value, SecretStr):
                     environment[alias] = value.get_secret_value()
-                elif name == "data_centers":
+                elif name in ("data_centers", "worker_cpu_ids") and isinstance(value, tuple):
                     environment[alias] = ",".join(value)
                 else:
                     environment[alias] = str(value)
@@ -125,7 +128,18 @@ class Settings(BaseSettings):
     @field_validator("data_centers", mode="before")
     @classmethod
     def parse_data_centers(cls, value: object) -> object:
-        return tuple(filter(None, value.split(","))) if isinstance(value, str) else value
+        return tuple(filter(None, map(str.strip, value.split(",")))) if isinstance(value, str) else value
+
+    @field_validator("worker_cpu_ids", mode="before")
+    @classmethod
+    def parse_worker_cpu_ids(cls, value: object) -> object:
+        return tuple(cpu_id.strip() for cpu_id in value.split(",")) if isinstance(value, str) else value
+
+    @property
+    def worker_cpu_choices(self) -> tuple[str, ...]:
+        if self.worker_cpu_ids is not None:
+            return self.worker_cpu_ids
+        return ("cpu3c", "cpu5c") if self.worker_cpu_id is None else (self.worker_cpu_id,)
 
     @field_validator("gateway_url")
     @classmethod

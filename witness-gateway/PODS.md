@@ -376,8 +376,8 @@ results and recording recovery remain available after that deadline. See [compet
 
 RunPod's [CPU create contract](https://docs.runpod.io/api-reference-v2/pods/create-a-pod)
 accepts TCP ports with CPU compute; the [port guide](https://docs.runpod.io/pods/configuration/expose-ports)
-describes public-IP forwarding and dynamic external ports. The selected shape is
-Secure Cloud `cpu3c`, two vCPUs, with `8000/tcp`. A missing public mapping keeps the
+describes public-IP forwarding and dynamic external ports. Workers default to
+Secure Cloud, four vCPUs and `8000/tcp`. A missing public mapping keeps the
 allocation unready. This path requires direct TCP; it does not use RunPod's HTTP
 proxy. Validate the exact image, shape, datacenter and mapped port on RunPod
 before deployment; documentation and local fixtures do not establish live reachability.
@@ -425,6 +425,14 @@ fresh inventory at admission plus durable headroom for unresolved creates,
 identified by deployment, round, hotkey and start ID. `WITNESS_MAX_PODS` sets the
 worker count limit. RunPod hourly costs remain available as reporting metadata.
 
+Set `WITNESS_CPU_IDS` to a primary worker CPU flavor and an optional fallback
+separated by a comma. The default is `cpu3c,cpu5c`. Every flavor uses
+`WITNESS_VCPU` (default 4). If `WITNESS_CPU_IDS` is unset, an explicit
+`WITNESS_CPU_ID` pins a single flavor.
+`WITNESS_DATA_CENTERS` passes the configured data centers to RunPod for every
+worker attempt and for the gateway Pod. Separate the IDs with commas, or leave
+the setting empty to let RunPod choose where to place the Pod.
+
 Each registered hotkey has at most one queued connection intent. Repeated starts,
 including fresh IDs from other clients, return that intent without changing its
 FIFO position. When its turn arrives, an intent terminates the miner's existing
@@ -440,14 +448,20 @@ bounds allocation and retirement work independently. Returning an existing
 endpoint does not schedule provider or authorization work.
 
 The R2 journal at `pod-admission/v1/<deployment>.json` records authorization before
-the provider POST. If the POST or authorization write has an uncertain outcome, the
-gateway waits for the original Pod to appear; it never repeats the create merely
-because a timeout or restart elapsed. That unresolved create continues
-to count against capacity. An operator must reconcile provider inventory before
-manually clearing an unresolved admission record. Confirmed lost Pods release
-their physical capacity. Known terminal outcomes retry journal completion without
-another provider POST. Request IDs, including requests joined to an existing queue
-entry, remain idempotent for the round after later allocations and gateway restarts.
+the first provider POST for an intent. An explicit capacity rejection lets the
+gateway try the fallback once under that same intent after checking authorization
+and the round deadline. A failed check settles the confirmed rejection. If the
+POST or authorization write has an uncertain outcome, the gateway waits for the
+original Pod to appear. That unresolved create continues to count against
+capacity across timeouts and restarts. An operator must reconcile provider
+inventory before manually clearing an unresolved admission record. Confirmed lost
+Pods release their physical capacity. Known terminal outcomes retry journal
+completion without another provider POST. Request IDs, including requests joined
+to an existing queue entry, remain idempotent after later allocations and gateway
+restarts within the same round.
+
+Resolve submitted creates before changing the worker placement settings or
+rolling back to a build with different placement settings.
 
 One gateway coordinates worker creation; a host file lock allows one revivor
 process on the independent host. Multiple supervisor hosts are not supported.

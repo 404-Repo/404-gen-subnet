@@ -22,7 +22,14 @@ from pod_gateway.control import DrainControl, Peer, Registry
 from pod_gateway.diagnostics import output
 from pod_gateway.lifecycle import Allocator
 from pod_gateway.membership import Membership
-from pod_gateway.runpod import CreateRejected, CreateUnknown, PodProvider, ProviderUnavailable, RunPodClient
+from pod_gateway.runpod import (
+    CreateCapacityUnavailable,
+    CreateRejected,
+    CreateUnknown,
+    PodProvider,
+    ProviderUnavailable,
+    RunPodClient,
+)
 from pod_gateway.server import Gateway
 from subnet_common.witness.auth import Authenticator
 from subnet_common.witness.models import Pod, PodSpec, Scope, json_bytes
@@ -1119,6 +1126,75 @@ def test_gateway_restart_retains_an_unknown_creation_without_replaying_it() -> N
                                      {"start_id": SECOND})
             assert (await response.json())["session"]["start_id"] == FIRST
             await asyncio.sleep(0.05)
+            assert provider.creates == 1
+
+    asyncio.run(scenario())
+
+
+def test_gateway_adopts_a_late_fallback_pod_after_restart() -> None:
+    class DelayedFallback(Provider):
+        requests: int = 0
+        late: dict[str, object] | None = None
+
+        def create(self, body: dict[str, object]) -> Pod:
+            self.requests += 1
+            if self.requests == 1:
+                raise CreateCapacityUnavailable("No capacity", status=400)
+            self.late = body
+            raise CreateUnknown("Lost fallback response")
+
+    async def scenario() -> None:
+        state, provider, clock = MemoryState(), DelayedFallback(), [1000.0]
+        async with coordinator(provider, state, clock) as gateway:
+            spec = replace(gateway.allocator.spec, vcpu_count=4, fallback_cpu_id="cpu5c")
+            gateway.allocator.spec = spec
+            scope = gateway.scope(KEYS[0].ss58_address)
+            gateway.queue.enqueue(scope, FIRST, None)
+            await gateway._step()
+            pending = gateway.queue.pending(scope)
+            assert pending is not None and pending.submitted
+        assert provider.requests == 2 and provider.late is not None
+        late = Provider.create(provider, provider.late)
+
+        async with coordinator(provider, state, clock) as restarted:
+            restarted.allocator.spec = spec
+            restarted._publish(provider.list())
+            await restarted._step()
+            selected = restarted.allocator.current(scope)
+            assert selected is not None and selected.phase == "allocated"
+            assert selected.pod_id == late.id
+            assert restarted.queue.pending(scope) is None
+        assert provider.requests == 2
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("lookup_failed", [False, True])
+def test_gateway_checks_ownership_again_before_sending_a_fallback(lookup_failed: bool) -> None:
+    class NoCapacity(Provider):
+        def create(self, body: dict[str, object]) -> Pod:
+            self.creates += 1
+            raise CreateCapacityUnavailable("No capacity", status=400)
+
+    async def scenario() -> None:
+        provider = NoCapacity()
+        async with coordinator(provider, MemoryState(), [1000.0]) as gateway:
+            gateway.allocator.spec = replace(gateway.allocator.spec, fallback_cpu_id="cpu5c")
+            scope = gateway.scope(KEYS[0].ss58_address)
+
+            def fence() -> bool:
+                if provider.creates == 0:
+                    return True
+                if lookup_failed:
+                    raise ProviderUnavailable("Inventory unavailable", status=503)
+                return False
+
+            gateway.fence = fence
+            gateway.queue.enqueue(scope, FIRST, None)
+            await gateway._step()
+            attempt = gateway.queue.attempt(scope)
+            assert attempt is not None and attempt.rejected
+            assert gateway.queue.pending(scope) is None
             assert provider.creates == 1
 
     asyncio.run(scenario())
