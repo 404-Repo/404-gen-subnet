@@ -371,10 +371,10 @@ change competition accounting. The runtime and validator must enforce this on
 both API and subscription routes, explicitly defaulting to Standard so account
 defaults cannot select Flex.
 
-The [published rate file](budgets/pricing.json) lists eight supported
-models, checked 2026-10-27. The operator can add models through the
-[shared model table](../witness-gateway/README.md#model-table) while generations
-run. Existing model rows and budget rules remain fixed. Values below are
+The [published rate file](budgets/pricing.json) lists the supported models.
+The GPT-6.2 entries apply starting in round `gpt-10`. The operator can add models
+through the [shared model table](../witness-gateway/README.md#model-table) while
+generations run. Existing model rows and budget rules remain fixed. Values below are
 **credits per token**. With this credit
 scale, the numbers also equal the published USD price per million tokens: 2 credits
 per token represents $2 per million tokens.
@@ -389,6 +389,8 @@ per token represents $2 per million tokens.
 | `gpt-5.6-sol` | 4 | 20 | 8 | 30 |
 | `gpt-5.6-terra` | 2 | 12 | 4 | 18 |
 | `gpt-5.6-luna` | 0.20 | 1.20 | 0.40 | 1.80 |
+| `gpt-6.2-astra` | 8 | 40 | 16 | 60 |
+| `gpt-6.2-sol` | 2 | 10 | 4 | 15 |
 
 `long_context_above_input_tokens` is a pricing threshold for **one model request**,
 checked against `usage.input_tokens`, including images and conversation history.
@@ -414,6 +416,12 @@ GPT-6.1 Terra (`gpt-6.1-terra`) is available through the
 [Responses API](https://developers.openai.com/api/docs/models/gpt-6.1-terra) and
 [Codex subscriptions](https://learn.chatgpt.com/docs/pricing#feature-availability)
 on eligible plans; subscription access depends on workspace controls.
+
+GPT-6.2 Astra and Sol use the model IDs `gpt-6.2-astra` and `gpt-6.2-sol` on both
+Witness credential paths. Set `reasoning.effort` to `low` or higher. Access depends
+on your API project or your ChatGPT plan and workspace settings.
+[API guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.2-astra)
+· [Codex availability](https://learn.chatgpt.com/docs/pricing#feature-availability)
 
 ### Calls and failures
 
