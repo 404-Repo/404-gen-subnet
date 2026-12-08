@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import stat
 import threading
+import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +15,7 @@ from typing import cast
 
 import httpx
 from bittensor_wallet import Keypair
+from subnet_common.competition.submissions import MinerSubmission
 from subnet_common.witness.models import Scope
 from subnet_common.witness.state import Snapshot, StateConflict
 from witness_client import CapturedResponse, WitnessError
@@ -44,6 +48,59 @@ PRICING = canonical(
 
 
 START = "00000000-0000-4000-8000-000000000001"
+
+
+def retained_zip(commit: str, *, data_path: str | None = "assets/data.bin") -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.comment = commit.encode()
+        archive.writestr("main.py", "def generate(*args): return None\n")
+        archive.writestr("assets.c", "directory sort fixture\n")
+        if data_path is not None:
+            file = zipfile.ZipInfo(data_path)
+            file.external_attr = (stat.S_IFREG | 0o755) << 16
+            archive.writestr(file, b"\x00fixture\xff\n")
+    return buffer.getvalue()
+
+
+def retained_source_objects(
+    round_num: int, hotkey: str, submission: MinerSubmission, archive: bytes | None = None
+) -> dict[str, bytes]:
+    data = retained_zip(submission.commit) if archive is None else archive
+    prefix = f"sources/v2/rounds/{round_num}/{hotkey}/{submission.repo}/{submission.commit}/"
+    manifest = {
+        "schema_version": 2,
+        "round_number": round_num,
+        "round": submission.round,
+        "hotkey": hotkey,
+        "repo": submission.repo,
+        "commit": submission.commit,
+        # git write-tree with the three fixture files and the executable data.bin mode.
+        "git_tree": "5947deb1d7b1bac886bd7035eba2760260b7da2b",
+        "entrypoint": "main.py",
+        "source": {
+            "bucket": "miner-repo-archive",
+            "key": prefix + "source.zip",
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "size_bytes": len(data),
+            "format": "zip",
+        },
+    }
+    return {prefix + "manifest.json": canonical(manifest), prefix + "source.zip": data}
+
+
+def mock_archive_http(objects: dict[str, bytes]) -> tuple[httpx.AsyncClient, list[str]]:
+    reads: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.scheme == "https" and request.url.host == "archive.subnet404.xyz"
+        assert "Authorization" not in request.headers
+        key = request.url.path.removeprefix("/")
+        reads.append(key)
+        return httpx.Response(200, content=objects[key]) if key in objects else httpx.Response(404)
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler)), reads
 
 
 class MemoryState:
