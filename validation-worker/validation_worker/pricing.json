@@ -1,7 +1,7 @@
 {
   "checked_on": "2026-12-05",
   "usd_per_credit": 0.000001,
-  "credits_per_prompt": 5000000,
+  "credits_per_prompt": 3000000,
   "calls_per_prompt": 60,
   "long_context_above_input_tokens": 272000,
   "providers": {

@@ -48,8 +48,8 @@ client, proof parameters and configuration in the
 The **model table** is one JSON object in the configured R2 bucket at
 `pod-pricing/v1/<deployment>.json`. It contains supported model IDs, token weights,
 the context threshold and prompt limits. The operator's `publish-pricing` command
-is its only writer. Updates may add models; existing rows, limits and routing
-configuration cannot change or be removed.
+is its only writer. Updates may add models and change the per-prompt credit
+budget. Existing model rows, the call cap and routing configuration are fixed.
 
 With the operator's `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and
 `R2_BUCKET` configured, publish from this directory:
@@ -60,14 +60,12 @@ python -m pod_gateway publish-pricing --deployment witness-public-v3 \
 ```
 
 The command writes the shared table; it does not build images or restart Pods.
-Publish the initial table before starting workers. To add a model, append its row
-to the input JSON and run the same command. Workers load the table at startup and
+Publish the initial table before starting workers. Edit the input JSON and run
+the same command to add a model or change the credit budget. Workers load the table at startup and
 refresh it when a request names a model missing from their cache. An addition is
 available to the next call in an existing generation. Known model rows remain
 valid, so pending usage, retries and old captures keep their existing prices.
-The table keeps the 60-call cap and 5,000,000-credit default. Candidate and manual
-replay apply the 3,000,000-credit cap from round `gpt-10` onward. Cache accounting
-and context tiers apply across rounds.
+Replay uses the current table's credit budget and 60-call cap.
 
 Gateway readiness checks the selected Pod and proof key. Pricing file hashes in
 retained journals are informational; they do not require old and new tables to

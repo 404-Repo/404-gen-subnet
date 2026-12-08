@@ -120,7 +120,7 @@ async def run_validation(
                                 pricing = await read_object(
                                     r2, r2.bucket, f"pod-pricing/v1/{settings.witness_deployment}.json"
                                 )
-                                budget = PromptBudget(pricing, round_name=frozen.round)
+                                budget = PromptBudget(pricing)
                                 budget.charges = state.charges
                                 budget.accept()
                                 prompt = next(prompt for prompt in frozen.prompts if prompt.id == prompt_id)

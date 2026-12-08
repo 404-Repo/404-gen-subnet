@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from subnet_common.witness.pricing import PricingStore
+from subnet_common.witness.pricing import BudgetRejected, PricingStore, PromptBudget
 from subnet_common.witness.state import R2StateStore
 from support import MemoryState
 from test_recording import BODY, PRICING, SCOPE, invocation
@@ -25,7 +25,7 @@ def extended_pricing() -> bytes:
     return canonical(table)
 
 
-def test_publishing_adds_models_without_replacing_existing_rows() -> None:
+def test_publishing_adds_models_and_updates_the_credit_budget() -> None:
     prices = PricingStore(MemoryState(), SCOPE.deployment)
     directory = Path(__file__).resolve().parents[2] / "miner-reference/budgets"
     prices.publish((directory / "pricing-2026-10-19.json").read_bytes())
@@ -33,6 +33,12 @@ def test_publishing_adds_models_without_replacing_existing_rows() -> None:
     prices.publish(updated)
     prices.publish(updated)
     assert prices.read() == updated
+    replay = PromptBudget(prices.read())
+    replay.consume("first", "gpt-6.2-astra", {"input_tokens": 5, "output_tokens": 74_999})
+    replay.accept()
+    replay.consume("second", "gpt-6.2-astra", {"input_tokens": 1, "output_tokens": 1})
+    with pytest.raises(BudgetRejected, match="exceeds"):
+        replay.accept()
 
 
 def test_publish_command_updates_the_shared_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -59,11 +65,10 @@ def test_publish_command_updates_the_shared_table(tmp_path: Path, monkeypatch: p
         {"models": {"fixture": {"input_credits_per_token": 1, "output_credits_per_token": 1,
                                   "long_input_credits_per_token": 2, "long_output_credits_per_token": 2}}},
         {"calls_per_prompt": 61},
-        {"credits_per_prompt": 6_000_000},
         {"long_context_above_input_tokens": 1},
     ],
 )
-def test_publishing_rejects_changes_to_existing_models_and_budget_rules(changes: dict[str, object]) -> None:
+def test_publishing_rejects_changes_to_existing_models_and_other_settings(changes: dict[str, object]) -> None:
     prices = PricingStore(MemoryState(), SCOPE.deployment)
     prices.publish(PRICING)
     with pytest.raises(ValueError):

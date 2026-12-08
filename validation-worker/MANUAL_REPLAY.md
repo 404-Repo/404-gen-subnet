@@ -155,10 +155,9 @@ Missing final grids, unreadable storage and corrupt saved records remain
 missing-evidence results.
 
 The pricing file defaults to `validation_worker/pricing.json`. Use `--pricing`
-to select the rates and default limits. For GPT rounds from `gpt-10` onward,
-replay caps the credit allowance at 3,000,000 per prompt. Replays do not compare
-the table's hash with capture metadata. The operator manages pricing updates.
-Replay uses the round's retained storage prefix.
+to select the table used for budget checks. Replays do not compare its hash with
+capture metadata; the operator manages pricing updates. The round's retained
+storage prefix is honored.
 Only consumed response bodies are downloaded. Failed outcomes still retained in
 the journals remain indexed. Usable response reuse counts once per prompt;
 each prompt has its own budget. Unrelated exchanges need not be consumed.

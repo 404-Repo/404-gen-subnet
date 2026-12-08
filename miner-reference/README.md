@@ -337,14 +337,12 @@ meshes, pretrained-weight downloads and baked image textures cannot supply asset
 
 ## Budget
 
-Starting in round `gpt-10`, each prompt has a **3,000,000-credit budget ($3)** and
-a **60-call cap**. Earlier GPT rounds use 5,000,000 credits ($5) per prompt. One
-credit represents $0.000001 of Standard API usage.
-
-The limits cover all models and all generation, refinement, criticism and
-comparison calls consumed by replay. Rejected and discarded candidates count
-when replay consumes their calls. Exactly the round's credit limit and exactly
-60 calls are allowed. Restarts, credentials and model switches do not reset them.
+Each prompt has a nominal **3,000,000-credit budget and a 60-call cap**, shared across
+all models and the generation, refinement, criticism and comparison calls consumed by its replay.
+One credit represents $0.000001 of Standard API usage, so the allowance is equivalent
+to $3. Rejected and discarded candidates count when their calls are consumed. Exactly 3,000,000 credits and
+exactly 60 calls are within the nominal limits. Restarts, credentials and model
+switches do not reset them.
 
 **Unused budget cannot transfer between prompts or offset another prompt's overrun.**
 Overrun allowances, any additional submission-wide limit and penalties remain
@@ -376,8 +374,7 @@ defaults cannot select Flex.
 The [published rate file](budgets/pricing.json) lists the supported models.
 The GPT-6.2 entries apply starting in round `gpt-10`. The operator can add models
 through the [shared model table](../witness-gateway/README.md#model-table) while
-generations run. The file retains the 5,000,000-credit default. Replay applies the
-credit limit for the recorded round. Values below are
+generations run. The table also sets the per-prompt credit budget. Values below are
 **credits per token**. With this credit
 scale, the numbers also equal the published USD price per million tokens: 2 credits
 per token represents $2 per million tokens.
@@ -408,7 +405,7 @@ For example, Sol 6.1 with 10,000 input and 20,000 output tokens uses
 **220,000 credits and one call**, equivalent to $0.22 at Standard prices.
 
 The model table may grow without changing existing model weights, endpoint
-mappings, context tiers or prompt limits. New models become available to the next
+mappings, context tiers or the call cap. New models become available to the next
 call, including in a running generation. The witness supports API and Codex subscription
 Responses routes; access and usage support must be confirmed for each allowed
 combination. UI labels and undocumented aliases do not establish a pricing

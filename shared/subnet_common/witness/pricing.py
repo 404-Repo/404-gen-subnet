@@ -1,4 +1,4 @@
-"""Shared model rates and verified usage costs; publishing may only add models."""
+"""Shared model rates, credit budgets and verified usage costs."""
 
 import json
 from decimal import Decimal
@@ -26,7 +26,8 @@ class ModelTable(BaseModel):
     models: dict[str, ModelRates]
 
     def require_extension(self, previous: "ModelTable") -> None:
-        if self.model_dump(exclude={"models", "checked_on"}) != previous.model_dump(exclude={"models", "checked_on"}):
+        editable = {"models", "checked_on", "credits_per_prompt"}
+        if self.model_dump(exclude=editable) != previous.model_dump(exclude=editable):
             raise ValueError("Model table limits and configuration cannot change")
         if any(self.models.get(model) != rates for model, rates in previous.models.items()):
             raise ValueError("Existing models and rates cannot change or be removed")
@@ -60,12 +61,8 @@ def credits(rates: dict[str, object], model: str, usage: object) -> Decimal | No
 
 
 class PromptBudget:
-    def __init__(self, pricing: bytes, *, round_name: str = "") -> None:
+    def __init__(self, pricing: bytes) -> None:
         self.rates = json.loads(pricing, parse_float=Decimal)
-        self.credit_limit = Decimal(str(self.rates["credits_per_prompt"]))
-        competition, _, round_number = round_name.rpartition("-")
-        if competition == "gpt" and round_number.isdecimal() and int(round_number) >= 10:
-            self.credit_limit = min(self.credit_limit, Decimal(3_000_000))
         self.charges: dict[str, Decimal | None] = {}
 
     def consume(self, call_id: str, model: str, usage: object, *, not_dispatched: bool = False) -> None:
@@ -77,7 +74,9 @@ class PromptBudget:
         if any(value is None for value in self.charges.values()):
             raise BudgetRejected("Consumed call has unknown usage")
         total = sum((value for value in self.charges.values() if value is not None), Decimal(0))
-        if len(self.charges) > int(self.rates["calls_per_prompt"]) or total > self.credit_limit:
+        if len(self.charges) > int(self.rates["calls_per_prompt"]) or total > Decimal(
+            str(self.rates["credits_per_prompt"])
+        ):
             raise BudgetRejected("Replayed prompt exceeds its frozen budget")
 
 
