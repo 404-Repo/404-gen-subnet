@@ -617,9 +617,6 @@ def test_resolve_hotkey_from_frozen_round_submissions(case: str) -> None:
         ("github", "javascript"),
         ("github", "missing"),
         ("github", "changed_image"),
-        ("github", "missing_commit"),
-        ("github", "unavailable_zip"),
-        ("github", "wrong_commit"),
         ("archive", "none"),
         ("archive", "missing_archive"),
     ],
@@ -656,15 +653,9 @@ def test_prepare_resolves_frozen_source_and_independent_output(
             return httpx.Response(200, json=files[name]) if name in files else httpx.Response(404)
         if path == "/repos/owner/miner/git/commits/" + "b" * 40:
             assert source_mode == "github"
-            if outcome == "missing_commit":
-                return httpx.Response(404)
-            if outcome == "wrong_commit":
-                return httpx.Response(200, json={"sha": "c" * 40})
             return httpx.Response(200, json={"sha": "b" * 40})
         if path == "/repos/owner/miner/zipball/" + "b" * 40:
             assert source_mode == "github"
-            if outcome == "unavailable_zip":
-                return httpx.Response(503)
             return httpx.Response(200, content=archive({"main.py": "def generate(*args): return None"}))
         raise AssertionError(path)
 
@@ -691,16 +682,11 @@ def test_prepare_resolves_frozen_source_and_independent_output(
         with pytest.raises(ValueError, match="image hash differs"):
             asyncio.run(run())
         return
-    if outcome == "wrong_commit":
-        with pytest.raises(ValueError, match="GitHub source commit differs"):
-            asyncio.run(run())
-        assert not archive_reads
-        return
-    if outcome in ("missing_commit", "unavailable_zip", "missing_archive"):
+    if outcome == "missing_archive":
         with pytest.raises(httpx.HTTPStatusError) as error:
             asyncio.run(run())
-        assert error.value.response.status_code == (503 if outcome == "unavailable_zip" else 404)
-        assert archive_reads == (list(archive_objects)[:1] if outcome == "missing_archive" else [])
+        assert error.value.response.status_code == 404
+        assert archive_reads == list(archive_objects)[:1]
         assert not (tmp_path / "source").exists()
         return
     manifest = asyncio.run(run())

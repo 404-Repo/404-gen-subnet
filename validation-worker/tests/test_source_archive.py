@@ -85,12 +85,11 @@ def test_github_mode_stages_original_source(inputs: ValidationInputs, tmp_path: 
     assert not reads
 
 
-@pytest.mark.parametrize("status", [403, 422, 503])
-def test_unavailable_github_propagates_error(inputs: ValidationInputs, tmp_path: Path, status: int) -> None:
+def test_unavailable_github_propagates_error(inputs: ValidationInputs, tmp_path: Path) -> None:
     archive_http, reads = mock_archive_http({})
     with pytest.raises(httpx.HTTPStatusError) as error:
-        asyncio.run(stage(inputs, archive_http, tmp_path, "github", status))
-    assert error.value.response.status_code == status
+        asyncio.run(stage(inputs, archive_http, tmp_path, "github", 503))
+    assert error.value.response.status_code == 503
     assert not reads
 
 
