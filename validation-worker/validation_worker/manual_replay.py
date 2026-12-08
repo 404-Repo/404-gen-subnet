@@ -244,6 +244,7 @@ def execute_prompt(
     *,
     directory: Path,
     plan: dict[str, Any],
+    round_name: str,
     renderer: Renderer,
     final_render: Callable[[str], bytes],
     source: ReplaySource,
@@ -337,6 +338,7 @@ def execute_prompt(
                         HostReplaySource(source, log, prompt, expired),
                         emit,
                         reference=(directory / "prompts" / prompt / "image.png").read_bytes(),
+                        round_name=round_name,
                     )
                     reply = {}
                 elif message["operation"] in ("model", "model_finish", "model_accept"):
@@ -855,6 +857,7 @@ def main() -> int:
                 return execute_prompt(
                     directory=args.output,
                     plan=trial_plan,
+                    round_name=prepared.round,
                     renderer=renderer,
                     final_render=lambda source: renderer.final_render(
                         prompt["id"], source, expected["output"], expected["saved_result"]["views"]

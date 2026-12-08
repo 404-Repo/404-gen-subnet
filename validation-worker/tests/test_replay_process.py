@@ -58,6 +58,8 @@ async def generate(image, seed, witness):
     [
         "async",
         "sync",
+        "round_9_budget",
+        "round_10_budget",
         "png",
         "tolerance",
         "request",
@@ -86,6 +88,8 @@ def test_complete_local_replay_bridge(
     case: Literal[
         "async",
         "sync",
+        "round_9_budget",
+        "round_10_budget",
         "png",
         "tolerance",
         "request",
@@ -130,6 +134,13 @@ def test_complete_local_replay_bridge(
         image=image,
         failure=recorded_failures.get(case),
     )
+    round_name = SCOPE.round
+    if case in ("round_9_budget", "round_10_budget"):
+        round_name = "gpt-9" if case == "round_9_budget" else "gpt-10"
+        pricing_path = tmp_path / "bundle/pricing.json"
+        pricing = json.loads(pricing_path.read_bytes())
+        pricing["models"]["fixture"].update(input_credits_per_token=350_000, output_credits_per_token=0)
+        pricing_path.write_bytes(canonical(pricing))
     if case == "index_miss":
         stale = recording.inventory.model_copy(deep=True)
         stale.captures.clear()
@@ -255,6 +266,7 @@ async def generate(image, seed, witness):
                 "source_commit": "a" * 40,
                 "renderer_id": RID,
             },
+            round_name=round_name,
             renderer=renderer,
             final_render=lambda source: renderer.final_render("one", source, expected, root + "submitted/one"),
             source=recording.source,
@@ -266,6 +278,7 @@ async def generate(image, seed, witness):
     assert result["passed"] == (
         case
         not in (
+            "round_10_budget",
             "request",
             "output",
             "missing_render",
@@ -280,7 +293,12 @@ async def generate(image, seed, witness):
     saved = (tmp_path / "console.log").read_text()
     if case not in ("none", "timeout", "missing_render", "caught_corrupt_render", "request"):
         assert "model_request" in console and "model_response" in console
-    if case in ("async", "sync", "png", "tolerance", "index_miss", "render_rejection"):
+    if case in ("round_9_budget", "round_10_budget"):
+        assert result["known_credits"] == "3500000"
+        assert result["accounting_accepted"] == (case == "round_9_budget")
+        if case == "round_10_budget":
+            assert result["failure_type"] == "BudgetRejected"
+    elif case in ("async", "sync", "png", "tolerance", "index_miss", "render_rejection"):
         assert result["output_exact"] and result["accounting_accepted"] and result["charged_calls"] == 1
         assert result["render_calls"] == 2 and result["final_render_available"]
         assert result["historical_renders_available"]
@@ -410,6 +428,7 @@ sys.stdin.readline()
             return execute_prompt(
                 directory=tmp_path,
                 plan={"prompt": "one"},
+                round_name=SCOPE.round,
                 renderer=renderer,
                 final_render=lambda source: PNG,
                 source=recording.source,

@@ -337,12 +337,14 @@ meshes, pretrained-weight downloads and baked image textures cannot supply asset
 
 ## Budget
 
-Each prompt has a nominal **5,000,000-credit budget and a 60-call cap**, shared across
-all models and the generation, refinement, criticism and comparison calls consumed by its replay.
-One credit represents $0.000001 of Standard API usage, so the allowance is equivalent
-to $5. Rejected and discarded candidates count when their calls are consumed. Exactly 5,000,000 credits and
-exactly 60 calls are within the nominal limits. Restarts, credentials and model
-switches do not reset them.
+Starting in round `gpt-10`, each prompt has a **3,000,000-credit budget ($3)** and
+a **60-call cap**. Earlier GPT rounds use 5,000,000 credits ($5) per prompt. One
+credit represents $0.000001 of Standard API usage.
+
+The limits cover all models and all generation, refinement, criticism and
+comparison calls consumed by replay. Rejected and discarded candidates count
+when replay consumes their calls. Exactly the round's credit limit and exactly
+60 calls are allowed. Restarts, credentials and model switches do not reset them.
 
 **Unused budget cannot transfer between prompts or offset another prompt's overrun.**
 Overrun allowances, any additional submission-wide limit and penalties remain
@@ -374,7 +376,8 @@ defaults cannot select Flex.
 The [published rate file](budgets/pricing.json) lists the supported models.
 The GPT-6.2 entries apply starting in round `gpt-10`. The operator can add models
 through the [shared model table](../witness-gateway/README.md#model-table) while
-generations run. Existing model rows and budget rules remain fixed. Values below are
+generations run. The file retains the 5,000,000-credit default. Replay applies the
+credit limit for the recorded round. Values below are
 **credits per token**. With this credit
 scale, the numbers also equal the published USD price per million tokens: 2 credits
 per token represents $2 per million tokens.

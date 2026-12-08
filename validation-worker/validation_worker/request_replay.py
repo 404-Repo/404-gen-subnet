@@ -297,6 +297,7 @@ class RecordedWitnessClient(_ClientState):
         emit: Callable[..., None],
         *,
         reference: bytes | None = None,
+        round_name: str = "",
     ) -> None:
         self.source, self.emit, self.reference = source, emit, reference
         self.looked_up: set[str] = set()
@@ -305,7 +306,7 @@ class RecordedWitnessClient(_ClientState):
         self.image_tolerance_matches: dict[str, tuple[PngDifference, ...]] = {}
         self.request_matches: dict[str, Literal["exact", "exact_png_pixels", "image_tolerance"]] = {}
         self.inventory = inventory.model_copy(update={"captures": dict(inventory.captures)})
-        self.budget = PromptBudget(pricing)
+        self.budget = PromptBudget(pricing, round_name=round_name)
         self.used: set[str] = set()
         self.unknown_usage: set[str] = set()
         self.assumed_failures: set[str] = set()

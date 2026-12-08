@@ -73,6 +73,7 @@ def run_recovery(
         return execute_prompt(
             directory=directory,
             plan=plan,
+            round_name=SCOPE.round,
             renderer=renderer,
             final_render=lambda output: renderer.final_render("one", output, expected, prefix + "submitted/one"),
             source=recording.source,

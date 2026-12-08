@@ -65,8 +65,9 @@ to the input JSON and run the same command. Workers load the table at startup an
 refresh it when a request names a model missing from their cache. An addition is
 available to the next call in an existing generation. Known model rows remain
 valid, so pending usage, retries and old captures keep their existing prices.
-The 60-call cap, 5,000,000-credit allowance, cache accounting and context tiers
-remain unchanged.
+The table keeps the 60-call cap and 5,000,000-credit default. Candidate and manual
+replay apply the 3,000,000-credit cap from round `gpt-10` onward. Cache accounting
+and context tiers apply across rounds.
 
 Gateway readiness checks the selected Pod and proof key. Pricing file hashes in
 retained journals are informational; they do not require old and new tables to

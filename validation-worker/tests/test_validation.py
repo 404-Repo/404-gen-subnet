@@ -25,7 +25,13 @@ from renderer_client import RenderOptions
 from replay_fixtures import PRICING, SCOPE, Capture
 from subnet_common.competition.generations import GenerationResult
 from subnet_common.competition.submissions import MinerSubmission
-from subnet_common.competition.validation import ValidationProgress, ValidationSource
+from subnet_common.competition.validation import (
+    PromptProgress,
+    ValidationProgress,
+    ValidationResult,
+    ValidationSource,
+    ValidationVerdict,
+)
 from subnet_common.github import GitHubClient
 from subnet_common.graceful_shutdown import GracefulShutdown
 from subnet_common.r2_client import R2Client
@@ -764,6 +770,95 @@ def test_worker_uses_the_checkpoint_source_mode(
     if old_prompts:
         assert progress.prompts["done"].status == "passed"
         assert progress.prompts["done"].attempts == 1
+
+
+@pytest.mark.parametrize(
+    ("round_num", "charge", "calls", "expected_status"),
+    [
+        (9, 5_000_000, 1, "passed"),
+        (9, 5_000_001, 1, "failed"),
+        (10, 3_000_000, 1, "passed"),
+        (10, 3_000_001, 1, "failed"),
+        (11, 3_000_001, 1, "failed"),
+        (10, 1, 60, "passed"),
+        (10, 1, 61, "failed"),
+    ],
+)
+def test_worker_applies_the_recorded_round_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, round_num: int, charge: int, calls: int, expected_status: str
+) -> None:
+    round_name = f"gpt-{round_num}"
+    ref = "a" * 40
+    charges = {f"call-{index}": Decimal(charge) for index in range(calls)}
+    batcher = AsyncMock()
+    batcher.read.return_value = ValidationProgress(
+        ref=ref, prompts={"one": PromptProgress(charges=charges)}
+    ).model_dump_json()
+    batcher.flush.return_value = True
+    digest = "d" * 64
+    prompt = PromptImage(
+        id="one", source_url="https://unused/one.png", sha256=digest, image_key=f"competition-inputs/v1/{digest}"
+    )
+    inputs = ValidationInputs(
+        round_num=round_num,
+        hotkey=SCOPE.hotkey,
+        ref=ref,
+        submission=MinerSubmission(
+            repo="fixture/miner", commit="b" * 40, revealed_at_block=1, tie_breaker="0" * 128, round=round_name
+        ),
+        prompts=[prompt.source_url],
+        seed=42,
+        generations={"one": GenerationResult(failure_reason="generation_failed")},
+        witness_storage_prefix="",
+    )
+    frozen = RoundInputs(
+        repository="fixture/competition",
+        branch="main",
+        revision=ref,
+        round=round_name,
+        number=round_num,
+        seed=42,
+        prompts=(prompt,),
+        generation_deadline_block=None,
+        storage_prefix="",
+    )
+    pricing = Path(__file__).resolve().parents[2] / "miner-reference/budgets/pricing.json"
+    replay = AsyncMock(return_value=ValidationResult(verdict=ValidationVerdict.PASSED))
+    monkeypatch.setattr(validation.GitBatcher, "create", AsyncMock(return_value=batcher))
+    monkeypatch.setattr(validation, "load_validation_inputs", AsyncMock(return_value=inputs))
+    monkeypatch.setattr(validation, "load_round_inputs", AsyncMock(return_value=frozen))
+    monkeypatch.setattr(validation, "prepare_source", AsyncMock(return_value=tmp_path))
+    monkeypatch.setattr(validation, "prepare_sandbox", Mock(return_value=tmp_path))
+    monkeypatch.setattr(validation, "read_object", AsyncMock(return_value=pricing.read_bytes()))
+    monkeypatch.setattr(validation, "validate_prompt", replay)
+    monkeypatch.delenv("RUNPOD_POD_ID", raising=False)
+    secret = secrets.token_urlsafe(16)
+    settings = Settings(
+        _env_file=None,
+        GITHUB_TOKEN=secret,
+        GITHUB_REPO="fixture/competition",
+        WITNESS_DEPLOYMENT=SCOPE.deployment,
+        R2_ENDPOINT="https://fixture.invalid",
+        R2_BUCKET="main",
+        R2_REPLAY_BUCKET="replay",
+        R2_ACCESS_KEY_ID="fixture",
+        R2_SECRET_ACCESS_KEY=secret,
+        RENDERER_ID="fixture",
+        SANDBOX_ROOT=tmp_path,
+    )
+    git, r2, http = Mock(spec=GitHubClient), Mock(spec=R2Client, bucket="main"), Mock(spec=httpx.AsyncClient)
+    terminal = asyncio.run(
+        run_validation(round_num, SCOPE.hotkey, ref, tmp_path, git, r2, http, settings, GracefulShutdown())
+    )
+    progress = ValidationProgress.model_validate_json(batcher.write.await_args.args[1]).prompts["one"]
+    assert terminal, progress.reason
+    assert progress.status == expected_status
+    assert progress.charges == charges
+    if expected_status == "failed":
+        assert "exceeds" in progress.reason
+        replay.assert_not_awaited()
+    else:
+        replay.assert_awaited_once()
 
 
 @pytest.mark.parametrize("failed_capture", [False, True], ids=["issued", "failed-http-200"])

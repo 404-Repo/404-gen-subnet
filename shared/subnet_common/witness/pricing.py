@@ -60,8 +60,12 @@ def credits(rates: dict[str, object], model: str, usage: object) -> Decimal | No
 
 
 class PromptBudget:
-    def __init__(self, pricing: bytes) -> None:
+    def __init__(self, pricing: bytes, *, round_name: str = "") -> None:
         self.rates = json.loads(pricing, parse_float=Decimal)
+        self.credit_limit = Decimal(str(self.rates["credits_per_prompt"]))
+        competition, _, round_number = round_name.rpartition("-")
+        if competition == "gpt" and round_number.isdecimal() and int(round_number) >= 10:
+            self.credit_limit = min(self.credit_limit, Decimal(3_000_000))
         self.charges: dict[str, Decimal | None] = {}
 
     def consume(self, call_id: str, model: str, usage: object, *, not_dispatched: bool = False) -> None:
@@ -73,9 +77,7 @@ class PromptBudget:
         if any(value is None for value in self.charges.values()):
             raise BudgetRejected("Consumed call has unknown usage")
         total = sum((value for value in self.charges.values() if value is not None), Decimal(0))
-        if len(self.charges) > int(self.rates["calls_per_prompt"]) or total > Decimal(
-            str(self.rates["credits_per_prompt"])
-        ):
+        if len(self.charges) > int(self.rates["calls_per_prompt"]) or total > self.credit_limit:
             raise BudgetRejected("Replayed prompt exceeds its frozen budget")
 
 
