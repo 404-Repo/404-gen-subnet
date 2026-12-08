@@ -22,9 +22,10 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, TypeVar
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from renderer_client import Renderer, RenderOptions, RenderRejected, RenderUnavailable
 from renderer_client.client import MAX_RESPONSE_BYTES
+from subnet_common.competition.validation import ValidationSource
 from witness_client import WitnessError
 from witness_client.calls import RequestKey
 
@@ -38,6 +39,7 @@ from .render_recovery import (
     RenderRecoverySearch,
 )
 from .request_replay import EvidenceUnavailable, RecordedWitnessClient, ReplaySource, RequestInventory, SavedCapture
+from .settings import DEFAULT_VALIDATION_SOURCE
 
 
 INDEX_CACHE = Path(__file__).resolve().parents[1] / ".reports/replay-indexes"
@@ -701,6 +703,12 @@ def parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = parser().parse_args()
+    try:
+        source_mode: ValidationSource = TypeAdapter(ValidationSource).validate_python(
+            os.environ.get("VALIDATION_SOURCE", DEFAULT_VALIDATION_SOURCE)
+        )
+    except ValidationError:
+        raise SystemExit("Set VALIDATION_SOURCE to archive or github") from None
     if not args.deployment:
         raise SystemExit("Configure --deployment or WITNESS_DEPLOYMENT")
     if args.jobs < 1:
@@ -722,6 +730,7 @@ def main() -> int:
     try:
         # Preparation dependencies are never imported by the miner worker.
         import boto3
+        import httpx
         from botocore.config import Config
         from subnet_common.github import GitHubClient
         from subnet_common.witness.models import Scope
@@ -761,9 +770,14 @@ def main() -> int:
         )
 
         async def resolve() -> PreparedReplay:
-            async with GitHubClient(args.competition_repo, token=secrets[0] or secrets[1] or None) as git:
+            async with (
+                GitHubClient(args.competition_repo, token=secrets[0] or secrets[1] or None) as git,
+                httpx.AsyncClient(timeout=30, trust_env=False) as archive_http,
+            ):
                 return await prepare(
                     git=git,
+                    archive_http=archive_http,
+                    source_mode=source_mode,
                     objects=objects,
                     round_name=args.round,
                     hotkey=args.hotkey,

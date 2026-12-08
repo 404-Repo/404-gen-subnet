@@ -27,6 +27,7 @@ from subnet_common.competition.prompts import require_prompts
 from subnet_common.competition.schedule import require_schedule
 from subnet_common.competition.seed import require_seed_from_git
 from subnet_common.competition.submissions import MinerSubmission, require_submissions
+from subnet_common.competition.validation import ValidationSource
 from subnet_common.github import GitHubClient
 from subnet_common.witness.models import Scope, json_bytes
 from subnet_common.witness.rounds import RoundInputs
@@ -48,6 +49,7 @@ from .request_replay import (
     png_request,
     replayable_captures,
 )
+from .source_archive import prepare_archive_source
 
 
 R2_READ_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
@@ -612,6 +614,8 @@ def resolve_hotkey(hotkey: str, submissions: dict[str, MinerSubmission], full_ro
 async def prepare(
     *,
     git: GitHubClient,
+    archive_http: httpx.AsyncClient,
+    source_mode: ValidationSource,
     objects: Evidence,
     round_name: str,
     hotkey: str,
@@ -664,14 +668,27 @@ async def prepare(
     selected = [p for p in inputs.prompts if prompt_id is None or p.id == prompt_id]
     if not selected:
         raise ValueError("Prompt ID is not in the frozen round")
-    emit("source_fetch", repository=submission.repo, commit=submission.commit, competition_ref=ref)
-    commit = await git.client.get(f"/repos/{submission.repo}/git/commits/{submission.commit}")
-    commit.raise_for_status()
-    if commit.json()["sha"] != submission.commit:
-        raise ValueError("GitHub source commit differs from the frozen submission")
-    archive = await git.client.get(f"/repos/{submission.repo}/zipball/{submission.commit}", follow_redirects=True)
-    archive.raise_for_status()
-    unpack_source(archive.content, output / "source")
+    emit("source_fetch", repository=submission.repo, commit=submission.commit, competition_ref=ref, mode=source_mode)
+    source = output / "source"
+    if source_mode == "archive":
+        retained = await prepare_archive_source(
+            archive_http, round_num=round_num, hotkey=hotkey, submission=submission, destination=source
+        )
+        emit(
+            "source_archive_loaded",
+            bucket=retained.source.bucket,
+            key=retained.source.key,
+            git_tree=retained.git_tree,
+            sha256=retained.source.sha256,
+        )
+    else:
+        commit = await git.client.get(f"/repos/{submission.repo}/git/commits/{submission.commit}")
+        commit.raise_for_status()
+        if commit.json()["sha"] != submission.commit:
+            raise ValueError("GitHub source commit differs from the frozen submission")
+        archive = await git.client.get(f"/repos/{submission.repo}/zipball/{submission.commit}", follow_redirects=True)
+        archive.raise_for_status()
+        unpack_source(archive.content, source)
     root = f"{inputs.storage_prefix}rounds/{full_round}/{hotkey}/"
     saved = GenerationsAdapter.validate_json(required(objects, root + "submitted.json"))
     collected = await get_generations(git, round_num, hotkey, ref)

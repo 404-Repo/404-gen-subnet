@@ -107,6 +107,9 @@ RunPod data center IDs, such as `["EU-CZ-1","EU-NL-1","EU-RO-1"]`.
 `VALIDATION_WORKER_ENV` supplies the worker's R2 and Witness
 settings. Include `"VALIDATION_JOBS":"8"` in that JSON to run up to eight prompts
 at once per Pod. GitHub settings come from the coordinator configuration. Set
+`"VALIDATION_SOURCE":"github"` in the worker environment to select GitHub source
+for fresh checkpoints when the source archive is unavailable. The default is
+`archive`, and resumed checkpoints retain their original source. Set
 `WITNESS_COMPETITION_BRANCH` in the worker environment when a test branch reuses
 frozen evidence from another branch.
 

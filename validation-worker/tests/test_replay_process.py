@@ -636,6 +636,7 @@ def test_hotkey_round_script_prepares_and_replays_without_live_services(
     for name in ("R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
         monkeypatch.setenv(name, "fixture-value")
     monkeypatch.setenv("R2_REPLAY_BUCKET", "replay-bucket")
+    monkeypatch.setenv("VALIDATION_SOURCE", "github")
     script = Path(__file__).resolve().parents[1] / "replay.py"
     arguments = [
         str(script),

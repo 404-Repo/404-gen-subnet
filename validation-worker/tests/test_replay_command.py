@@ -504,6 +504,7 @@ def test_journal_lookup_updates_png_matches_in_worker_and_host(
     pricing.write_bytes(PRICING)
 
     async def prepare(*, output: Path, **fields: object) -> PreparedReplay:
+        assert fields["source_mode"] == "archive"
         bundle = output / "bundle"
         bundle.mkdir()
         (bundle / "requests.json").write_text(inventory.model_dump_json())
@@ -574,6 +575,7 @@ def test_journal_lookup_updates_png_matches_in_worker_and_host(
     monkeypatch.setattr(local_replay, "INDEX_CACHE", tmp_path / "indexes")
     for name in ("R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_REPLAY_BUCKET"):
         monkeypatch.setenv(name, "fixture-value")
+    monkeypatch.delenv("VALIDATION_SOURCE", raising=False)
     monkeypatch.setattr(
         "sys.argv",
         [

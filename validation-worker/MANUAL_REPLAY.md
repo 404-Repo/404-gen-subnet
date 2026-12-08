@@ -6,11 +6,13 @@ validation flow.
 Replay one miner's frozen Python source for one prompt or an entire round. The
 host resolves the repository/commit from the competition's `submissions.json`,
 reads the official seed and retained prompt images, and fetches saved witness
-traffic from R2. Saved responses are returned only for matching canonical
-requests, providers, request IDs and subscription routing metadata. Responses are
-loaded on demand without new model calls. An uncaptured request produces a
-catchable SDK connection error, allowing the miner's retry or fallback logic to
-run. Replay trusts the saved recordings.
+traffic from R2. `VALIDATION_SOURCE=archive` uses the verified source at
+`https://archive.subnet404.xyz`. `VALIDATION_SOURCE=github` fetches the exact
+submission from GitHub. Each invocation uses the selected source. Saved responses
+are returned only for matching canonical requests, providers, request IDs and
+subscription routing metadata. Responses are loaded on demand without new model
+calls. An uncaptured request produces a catchable SDK connection error, allowing
+the miner's retry or fallback logic to run. Replay trusts the saved recordings.
 
 The unchanged `main.py:generate` runs in a local Python subprocess using the same
 interpreter and virtualenv as `replay.py`. Async `generate(image, seed, witness)`
@@ -44,6 +46,7 @@ Set the following operator configuration in the host environment:
 | `WITNESS_COMPETITION_REPO` | State repository; defaults to `404-Repo/404-active-competition` |
 | `WITNESS_COMPETITION_BRANCH` | State branch; defaults to `main` |
 | `GITHUB_TOKEN` or `WITNESS_GITHUB_TOKEN` | Optional private-repository read access |
+| `VALIDATION_SOURCE` | `archive` by default. Use `github` to read the submitted source from GitHub |
 
 For the closest reproduction, use the approved Python/package versions and the
 miner's permitted libraries. The current competition specifies Python 3.13/Linux
