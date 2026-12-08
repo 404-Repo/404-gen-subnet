@@ -49,8 +49,12 @@ class PromptProgress(BaseModel):
         }
 
 
+ValidationSource = Literal["archive", "github"]
+
+
 class ValidationProgress(BaseModel):
     ref: str = Field(pattern=r"^[0-9a-f]{40}$")
+    source_mode: ValidationSource = "github"
     prompts: dict[str, PromptProgress] = Field(default_factory=dict)
 
 

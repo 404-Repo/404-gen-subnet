@@ -9,6 +9,8 @@ from urllib.parse import unquote, urlsplit
 import aiofiles
 import httpx
 from botocore.exceptions import ClientError
+from loguru import logger
+from subnet_common.competition.validation import ValidationSource
 from subnet_common.github import GitHubClient
 from subnet_common.r2_client import R2Client
 from subnet_common.witness.models import json_bytes
@@ -18,6 +20,7 @@ from witness_pod.records import Call
 
 from validation_worker.inputs import ValidationInputs
 from validation_worker.settings import Settings
+from validation_worker.source_archive import prepare_archive_source
 
 
 class SourceArchiveNotFound(ValueError):
@@ -97,7 +100,24 @@ def extract_source(archive: Path, destination: Path) -> None:
                 shutil.copyfileobj(content, output)
 
 
-async def prepare_source(inputs: ValidationInputs, git: GitHubClient, directory: Path) -> Path:
+async def prepare_source(
+    inputs: ValidationInputs, git: GitHubClient, http: httpx.AsyncClient, directory: Path, source_mode: ValidationSource
+) -> Path:
+    source = directory / "source"
+    if source_mode == "archive":
+        retained = await prepare_archive_source(
+            http,
+            round_num=inputs.round_num,
+            hotkey=inputs.hotkey,
+            submission=inputs.submission,
+            destination=source,
+        )
+        logger.info(
+            f"Loaded retained source from {retained.source.bucket}/{retained.source.key} "
+            f"(sha256={retained.source.sha256})"
+        )
+        return source
+
     archive = directory / "source.tar.gz"
     try:
         await download(git.client, f"/repos/{inputs.submission.repo}/tarball/{inputs.submission.commit}", archive)
@@ -107,7 +127,6 @@ async def prepare_source(inputs: ValidationInputs, git: GitHubClient, directory:
         raise SourceArchiveNotFound(
             f"GitHub returned 404 Not Found for submitted source {inputs.submission.repo}@{inputs.submission.commit}"
         ) from error
-    source = directory / "source"
     await asyncio.to_thread(source.mkdir)
     await asyncio.to_thread(extract_source, archive, source)
     return source

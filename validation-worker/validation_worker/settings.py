@@ -3,6 +3,10 @@ from typing import Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from subnet_common.competition.validation import ValidationSource
+
+
+DEFAULT_VALIDATION_SOURCE: ValidationSource = "archive"
 
 
 class Settings(BaseSettings):
@@ -16,6 +20,7 @@ class Settings(BaseSettings):
     github_token: SecretStr = Field(..., alias="GITHUB_TOKEN", description="GitHub personal access token")
     github_repo: str = Field(..., alias="GITHUB_REPO", description="Git repo with the current competition state")
     github_branch: str = Field(default="main", alias="GITHUB_BRANCH", description="Competition Git branch to read")
+    validation_source: ValidationSource = Field(DEFAULT_VALIDATION_SOURCE, alias="VALIDATION_SOURCE")
 
     min_check_state_interval_seconds: int = Field(
         default=120,

@@ -18,8 +18,9 @@ from botocore.response import StreamingBody
 from openai.types.responses.easy_input_message_param import EasyInputMessageParam
 from PIL import Image
 from renderer_client import RenderOptions, RenderRejected, RenderUnavailable
-from replay_fixtures import PRICING, SCOPE, Capture
+from replay_fixtures import PRICING, SCOPE, Capture, mock_archive_http, retained_source_objects
 from subnet_common.competition.submissions import MinerSubmission
+from subnet_common.competition.validation import ValidationSource
 from subnet_common.github import GitHubClient
 from subnet_common.witness.models import Scope, json_bytes
 from subnet_common.witness.rounds import PromptImage, RoundInputs
@@ -609,9 +610,26 @@ def test_resolve_hotkey_from_frozen_round_submissions(case: str) -> None:
     assert resolve_hotkey(requested, submissions, settings["round_name"]) == settings["hotkey"]
 
 
-@pytest.mark.parametrize("outcome", ["none", "javascript", "missing", "changed_image"])
-def test_prepare_resolves_frozen_source_and_independent_output(tmp_path: Path, outcome: str) -> None:
+@pytest.mark.parametrize(
+    ("source_mode", "outcome"),
+    [
+        ("github", "none"),
+        ("github", "javascript"),
+        ("github", "missing"),
+        ("github", "changed_image"),
+        ("archive", "none"),
+        ("archive", "missing_archive"),
+    ],
+)
+def test_prepare_resolves_frozen_source_and_independent_output(
+    tmp_path: Path, source_mode: ValidationSource, outcome: str
+) -> None:
     objects, files, settings = round_fixture()
+    submissions = files["rounds/0/submissions.json"]
+    assert isinstance(submissions, dict)
+    submission = MinerSubmission.model_validate(submissions[settings["hotkey"]])
+    archive_objects = retained_source_objects(0, settings["hotkey"], submission)
+    archive_http, archive_reads = mock_archive_http({} if outcome == "missing_archive" else archive_objects)
     root = f"private/rounds/test-0/{SCOPE.hotkey}/"
     if outcome == "javascript":
         objects.values[root + "submitted.json"] = canonical({"one": {"js": root + "submitted/one.js", "size": 4}})
@@ -634,16 +652,23 @@ def test_prepare_resolves_frozen_source_and_independent_output(tmp_path: Path, o
                 return httpx.Response(200, text="https://prompts.example/one.png\n")
             return httpx.Response(200, json=files[name]) if name in files else httpx.Response(404)
         if path == "/repos/owner/miner/git/commits/" + "b" * 40:
+            assert source_mode == "github"
             return httpx.Response(200, json={"sha": "b" * 40})
         if path == "/repos/owner/miner/zipball/" + "b" * 40:
+            assert source_mode == "github"
             return httpx.Response(200, content=archive({"main.py": "def generate(*args): return None"}))
         raise AssertionError(path)
 
     async def run() -> PreparedReplay:
-        async with httpx.AsyncClient(base_url="https://github.test", transport=httpx.MockTransport(handler)) as http:
+        async with (
+            httpx.AsyncClient(base_url="https://github.test", transport=httpx.MockTransport(handler)) as http,
+            archive_http,
+        ):
             git = GitHubClient.with_client(http, settings["repo"])
             return await prepare(
                 git=git,
+                archive_http=archive_http,
+                source_mode=source_mode,
                 objects=objects,
                 output=tmp_path,
                 pricing=PRICING,
@@ -657,8 +682,21 @@ def test_prepare_resolves_frozen_source_and_independent_output(tmp_path: Path, o
         with pytest.raises(ValueError, match="image hash differs"):
             asyncio.run(run())
         return
+    if outcome == "missing_archive":
+        with pytest.raises(httpx.HTTPStatusError) as error:
+            asyncio.run(run())
+        assert error.value.response.status_code == 404
+        assert archive_reads == list(archive_objects)[:1]
+        assert not (tmp_path / "source").exists()
+        return
     manifest = asyncio.run(run())
     expected = json.loads((tmp_path / "prompts/one/expected.json").read_bytes())
+    if source_mode == "archive":
+        assert (tmp_path / "source/assets/data.bin").read_bytes() == b"\x00fixture\xff\n"
+        assert archive_reads == list(archive_objects)
+    else:
+        assert not archive_reads
+    assert manifest.source_repository == "owner/miner"
     assert manifest.source_commit == "b" * 40
     assert manifest.seed == 42
     assert expected["available"] == (outcome != "missing")

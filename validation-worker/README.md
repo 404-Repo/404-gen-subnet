@@ -21,6 +21,7 @@ The checkpoint is `rounds/{n}/{hotkey}/validation.json`:
 ```json
 {
   "ref": "original_40_character_input_commit",
+  "source_mode": "archive",
   "prompts": {
     "prompt_id": {
       "status": "pending",
@@ -37,7 +38,9 @@ The checkpoint is `rounds/{n}/{hotkey}/validation.json`:
 
 The worker resumes at the checkpoint's original `ref`, including its submission,
 prompts, seed and canonical output references. Progress commits advance the
-competition branch without changing these inputs.
+competition branch without changing these inputs. The checkpoint also keeps the
+source selected at creation. Existing checkpoints without `source_mode` use
+GitHub. To change the source for a candidate, start a fresh checkpoint.
 
 Each prompt has up to three recorded attempts, with delays of one second and then
 two seconds. The watchdog starts with the first attempt on each Pod and covers
@@ -79,10 +82,20 @@ queues progress through the same GitBatcher.
 The worker reads the candidate's `submissions.json`, `prompts.txt`, `seed.json`,
 `schedule.json` and `generated.json` at the checkpoint's pinned commit. It retrieves
 the frozen round record and hash-checks each prompt image when that prompt starts.
-Submitted source is fetched at its recorded commit and unpacked as regular files;
-submitted links and unsafe archive paths are rejected. No submitted install hooks
-are executed by the trusted worker. A GitHub 404 for the submitted source archive
-ends the job with a failed verdict and records the repository and commit.
+`VALIDATION_SOURCE` selects one source of miner code for a new checkpoint.
+
+- `archive` (default) reads `manifest.json` and `source.zip` under
+  `sources/v2/rounds/{round-number}/{hotkey}/{repo}/{commit}/` at
+  `https://archive.subnet404.xyz`. The worker verifies the frozen submission,
+  ZIP size and SHA-256, commit comment, and Git tree before staging. Use this same
+  verified archive for the independent source audit. A missing or invalid archive
+  leaves validation pending.
+- `github` downloads the tarball for the submitted repository and commit. Use
+  this mode for a fresh validation when the source archive is unavailable. A
+  GitHub source 404 ends the job with a failed verdict.
+
+Both modes reject archive links and unsafe paths and stage regular files without
+running install hooks. Saved replay evidence comes from R2 in both modes.
 
 R2 reads happen on demand:
 
@@ -178,6 +191,7 @@ install -m 755 /opt/nsjail/nsjail /usr/local/bin/nsjail
 GITHUB_TOKEN=your-competition-write-and-source-read-token
 GITHUB_REPO=owner/competition-state
 GITHUB_BRANCH=main
+VALIDATION_SOURCE=archive
 WITNESS_DEPLOYMENT=competition
 WITNESS_PROVIDER=codex
 R2_ENDPOINT=https://your-account.r2.cloudflarestorage.com
@@ -192,7 +206,8 @@ SANDBOX_TIMEOUT=1800
 LOG_LEVEL=DEBUG
 ```
 
-GitHub access must allow reading source and writing the competition checkpoint.
+GitHub access must allow reading competition state and writing its checkpoint.
+In `github` mode it also needs access to the submitted source.
 R2 credentials need object reads from both buckets. They remain in the trusted
 worker. `WITNESS_PROVIDER` selects the original `api` or `codex` request
 normalization and defaults to `codex`. `VALIDATION_JOBS` accepts 1 through 8

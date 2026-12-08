@@ -15,7 +15,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
@@ -23,8 +23,9 @@ from aiohttp import web
 from PIL import Image
 from renderer_client import RenderOptions
 from replay_fixtures import PRICING, SCOPE, Capture
+from subnet_common.competition.generations import GenerationResult
 from subnet_common.competition.submissions import MinerSubmission
-from subnet_common.competition.validation import ValidationProgress
+from subnet_common.competition.validation import ValidationProgress, ValidationSource
 from subnet_common.github import GitHubClient
 from subnet_common.graceful_shutdown import GracefulShutdown
 from subnet_common.r2_client import R2Client
@@ -34,7 +35,7 @@ from subnet_common.witness.rounds import PromptImage, RoundInputs
 from witness_client import WitnessError
 from witness_pod.renderer import RenderCache
 
-from validation_worker import execution
+from validation_worker import execution, validation
 from validation_worker.inputs import ValidationInputs
 from validation_worker.sandbox import ModelCall, encoded
 from validation_worker.settings import Settings
@@ -247,6 +248,7 @@ def generate(image, seed, witness, renderer):
             _env_file=None,
             GITHUB_TOKEN=self.secret,
             GITHUB_REPO="test/competition",
+            VALIDATION_SOURCE="github",
             WITNESS_DEPLOYMENT="test",
             R2_ENDPOINT=self.base + "/r2",
             R2_BUCKET="main",
@@ -690,6 +692,78 @@ def test_existing_checkpoint_keeps_completed_prompts() -> None:
     assert progress.prompts["chair"].status == "passed"
     assert progress.prompts["lamp"].status == "failed"
     assert progress.prompts["lamp"].reason == "Output differs"
+
+
+@pytest.mark.parametrize(
+    ("checkpoint", "configured_mode", "expected_mode"),
+    [
+        ("new", "archive", "archive"),
+        ("new", "github", "github"),
+        ("legacy", "archive", "github"),
+        ("archive", "github", "archive"),
+    ],
+)
+def test_worker_uses_the_checkpoint_source_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    checkpoint: str,
+    configured_mode: ValidationSource,
+    expected_mode: ValidationSource,
+) -> None:
+    old_prompts = {} if checkpoint == "new" else {"done": {"status": "passed", "attempts": 1}}
+    saved: dict[str, object] = {"ref": "a" * 40, "prompts": old_prompts}
+    if checkpoint == "archive":
+        saved["source_mode"] = checkpoint
+    batcher = AsyncMock()
+    batcher.read.return_value = None if checkpoint == "new" else json.dumps(saved)
+    batcher.flush.return_value = True
+
+    inputs = ValidationInputs(
+        round_num=0,
+        hotkey=SCOPE.hotkey,
+        ref="a" * 40,
+        submission=MinerSubmission(
+            repo="fixture/miner", commit="b" * 40, revealed_at_block=1, tie_breaker="0" * 128, round=SCOPE.round
+        ),
+        prompts=[],
+        seed=42,
+        generations={key: GenerationResult(failure_reason="generation_failed") for key in (*old_prompts, "unfinished")},
+        witness_storage_prefix="",
+    )
+    stage = AsyncMock(side_effect=ValueError("Source fixture rejected"))
+    monkeypatch.setattr(validation.GitBatcher, "create", AsyncMock(return_value=batcher))
+    monkeypatch.setattr(validation, "load_validation_inputs", AsyncMock(return_value=inputs))
+    monkeypatch.setattr(validation, "load_round_inputs", AsyncMock(return_value=Mock(spec=RoundInputs)))
+    monkeypatch.setattr(validation, "prepare_source", stage)
+    monkeypatch.setenv("VALIDATION_SOURCE", configured_mode)
+    secret = secrets.token_urlsafe(16)
+    settings = Settings(
+        _env_file=None,
+        GITHUB_TOKEN=secret,
+        GITHUB_REPO="fixture/competition",
+        WITNESS_DEPLOYMENT=SCOPE.deployment,
+        R2_ENDPOINT="https://fixture.invalid",
+        R2_BUCKET="main",
+        R2_REPLAY_BUCKET="replay",
+        R2_ACCESS_KEY_ID="fixture",
+        R2_SECRET_ACCESS_KEY=secret,
+        RENDERER_ID="fixture",
+        SANDBOX_ROOT=tmp_path,
+    )
+    git, r2, http = Mock(spec=GitHubClient), Mock(spec=R2Client), Mock(spec=httpx.AsyncClient)
+    finished = asyncio.run(
+        run_validation(0, SCOPE.hotkey, inputs.ref, tmp_path, git, r2, http, settings, GracefulShutdown())
+    )
+    assert not finished
+    stage.assert_awaited_once()
+    assert stage.await_args is not None
+    assert stage.await_args.args[-1] == expected_mode
+    progress = ValidationProgress.model_validate_json(batcher.write.await_args.args[1])
+    assert progress.source_mode == expected_mode
+    assert progress.prompts["unfinished"].status == "pending"
+    if old_prompts:
+        assert progress.prompts["done"].status == "passed"
+        assert progress.prompts["done"].attempts == 1
 
 
 @pytest.mark.parametrize("failed_capture", [False, True], ids=["issued", "failed-http-200"])

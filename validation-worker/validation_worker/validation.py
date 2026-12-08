@@ -107,7 +107,7 @@ async def run_validation(
                                     source_dir = Path(
                                         source_cleanup.enter_context(TemporaryDirectory(prefix=".source-", dir=output))
                                     )
-                                    source = await prepare_source(inputs, git, source_dir)
+                                    source = await prepare_source(inputs, git, http, source_dir, progress.source_mode)
                                     source_ready.set()
                                 if jail is None:
                                     slot_cleanup.close()
@@ -168,8 +168,11 @@ async def run_validation(
                     batcher = await GitBatcher.create(git=git, branch=settings.github_branch)
                 raw = await batcher.read(path)
                 progress = (
-                    ValidationProgress.model_validate_json(raw) if raw is not None else ValidationProgress(ref=ref)
+                    ValidationProgress.model_validate_json(raw)
+                    if raw is not None
+                    else ValidationProgress(ref=ref, source_mode=settings.validation_source)
                 )
+                logger.info(f"Validation source: round={round_num}, hotkey={hotkey}, mode={progress.source_mode}")
                 inputs = await load_validation_inputs(git, round_num, hotkey, progress.ref)
                 if set(progress.prompts) - inputs.generations.keys():
                     raise ValueError("Validation checkpoint contains foreign prompts")
