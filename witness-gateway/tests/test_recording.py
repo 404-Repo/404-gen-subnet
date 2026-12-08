@@ -190,19 +190,29 @@ def test_subscription_cached_tokens_use_the_full_input_rate() -> None:
 
 @pytest.mark.parametrize("provider", ["api", "codex"])
 @pytest.mark.parametrize(
-    "input_tokens,expected",
-    [(3, "38"), (272000, "272035"), (272001, "544054.5")],
+    "model,input_tokens,expected",
+    [
+        ("gpt-6.1-terra", 3, "38"),
+        ("gpt-6.1-terra", 272000, "272035"),
+        ("gpt-6.1-terra", 272001, "544054.5"),
+        ("gpt-6.2-astra", 3, "304"),
+        ("gpt-6.2-astra", 272000, "2176280"),
+        ("gpt-6.2-astra", 272001, "4352436"),
+        ("gpt-6.2-sol", 3, "76"),
+        ("gpt-6.2-sol", 272000, "544070"),
+        ("gpt-6.2-sol", 272001, "1088109"),
+    ],
 )
-def test_terra_61_uses_competition_rates_for_capture_and_replay(
-    provider: Literal["api", "codex"], input_tokens: int, expected: str
+def test_supported_model_uses_competition_rates_for_capture_and_replay(
+    provider: Literal["api", "codex"], model: str, input_tokens: int, expected: str
 ) -> None:
     pricing = (Path(__file__).resolve().parents[2] / "miner-reference/budgets/pricing.json").read_bytes()
     body = serialize_body(
-        {"model": "gpt-6.1-terra", "input": "image", "stream": True, "service_tier": "default"}, provider
+        {"model": model, "input": "image", "stream": True, "service_tier": "default"}, provider
     )
     item = RequestKey.from_body(provider, body)
     budget = Budget(MemoryState(), pricing)
-    budget.reserve(SCOPE, item, "terra-exchange", body)
+    budget.reserve(SCOPE, item, "model-exchange", body)
     usage = {
         "input_tokens": input_tokens,
         "output_tokens": 7,

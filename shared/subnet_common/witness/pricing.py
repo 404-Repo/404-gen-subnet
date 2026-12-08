@@ -1,4 +1,4 @@
-"""Shared model rates and verified usage costs; publishing may only add models."""
+"""Shared model rates, credit budgets and verified usage costs."""
 
 import json
 from decimal import Decimal
@@ -26,7 +26,8 @@ class ModelTable(BaseModel):
     models: dict[str, ModelRates]
 
     def require_extension(self, previous: "ModelTable") -> None:
-        if self.model_dump(exclude={"models", "checked_on"}) != previous.model_dump(exclude={"models", "checked_on"}):
+        editable = {"models", "checked_on", "credits_per_prompt"}
+        if self.model_dump(exclude=editable) != previous.model_dump(exclude=editable):
             raise ValueError("Model table limits and configuration cannot change")
         if any(self.models.get(model) != rates for model, rates in previous.models.items()):
             raise ValueError("Existing models and rates cannot change or be removed")
