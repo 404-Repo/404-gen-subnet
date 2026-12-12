@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, InternalServerError
 from pod_gateway.runpod import PodProvider, ProviderUnavailable, RunPodClient
 from pydantic import SecretStr, ValidationError
 from subnet_common.competition.match_report import DuelWinner
@@ -196,12 +196,38 @@ async def test_readiness_timeout_releases_pod_without_scoring(managed: Settings,
     assert not git.committed
 
 
-@pytest.mark.parametrize("status", [401, 403])
-async def test_bad_credentials_release_pod_and_wait_for_restart(managed: Settings, provider: Mock, status: int) -> None:
+async def test_inference_outage_after_readiness_leaves_match_unscored(managed: Settings, provider: Mock) -> None:
+    git = _duels([HK_A])
+
+    def vlm(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": MODEL}]})
+        return httpx.Response(503, json={"error": {"message": "Model unavailable"}})
+
+    with (
+        patch.object(httpx.AsyncHTTPTransport, "handle_async_request", side_effect=vlm),
+        pytest.raises(InternalServerError),
+    ):
+        async with AsyncOpenAI(api_key="test-model", max_retries=0) as client:
+            await judge_iteration(git, client, managed, GracefulShutdown(), NULL_DISCORD_NOTIFIER, provider)
+    assert not git.committed
+    assert CompetitionState.model_validate_json(git.files["state.json"]).stage == RoundStage.DUELS
+
+
+@pytest.mark.parametrize("status, ready", [(401, False), (403, False), (401, True)])
+async def test_bad_credentials_release_pod_and_wait_for_restart(
+    managed: Settings, provider: Mock, status: int, ready: bool
+) -> None:
     git = _duels([HK_A])
     provider.list.return_value = []
     provider.create.return_value = POD
     shutdown = GracefulShutdown()
+
+    def vlm(request: httpx.Request) -> httpx.Response:
+        if ready and request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": MODEL}]})
+        return httpx.Response(status)
+
     with (
         patch.object(main, "Settings", return_value=managed),
         patch.object(main, "setup_logging"),
@@ -210,7 +236,7 @@ async def test_bad_credentials_release_pod_and_wait_for_restart(managed: Setting
         patch.object(shutdown, "wait", side_effect=lambda timeout=None: shutdown.request_shutdown()) as wait,
         patch("judge_service.judge_iteration.GitHubClient") as github,
         patch("judge_service.judge_iteration.RunPodClient", return_value=provider),
-        patch.object(httpx.AsyncHTTPTransport, "handle_async_request", return_value=httpx.Response(status)),
+        patch.object(httpx.AsyncHTTPTransport, "handle_async_request", side_effect=vlm),
     ):
         github.return_value.__aenter__.return_value = git
         await main.main()

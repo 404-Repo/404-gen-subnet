@@ -115,7 +115,7 @@ These are all produced upstream and live behind a CDN prefix; the judge fetches 
 - **Cheap before expensive.** Front prompt-match runs first because the front is the most informative angle and most obvious wins show up there immediately.
 - **Order-bias mirroring.** Every comparison is run twice with sides swapped (`A,B` and `B,A`). VLMs systematically prefer one position; averaging the two cancels that out. When the two answers disagree, the angle is treated as noise.
 - **Commit only on a real gap.** Each stage requires a minimum score gap before it picks a winner. Small differences are treated as draws and pass through to the next stage.
-- **Fail safe, not loud.** A VLM call that fails JSON parsing falls back to a neutral score; missing embeddings skip the relevant sub-judge instead of aborting the duel.
+- **Inference failures.** If a scoring request fails after the client's retries, the judge leaves the match unscored and retries it on a later cycle. Unparseable model output still falls back to a neutral score. Missing embeddings skip the relevant sub-judge, and the optional explanation can be omitted.
 - **One stage runs no matter what.** Side guard (Stage 4) always runs at the end — see below.
 
 ### Stage 1 — Front prompt match

@@ -51,7 +51,7 @@ from typing import Any, Literal, cast
 import httpx
 import numpy as np
 from loguru import logger
-from openai import AsyncOpenAI
+from openai import APIError, AsyncOpenAI
 from pydantic import BaseModel, Field, ValidationError
 from subnet_common.competition.match_report import DuelWinner
 
@@ -474,8 +474,11 @@ async def _safe_chat_json(
                     logger.info(f"{label}: JSON parsed on attempt {attempt + 1}/{max_retries}")
                 return parsed
             last_err = ValueError(f"Unparseable VLM response: {text[:200]!r}")
-        except (ValidationError, ValueError) as exc:
-            last_err = exc
+        except APIError:
+            # The SDK handles request retries. Only the explanation is optional.
+            if isinstance(on_failure, IssuesSummary):
+                return on_failure
+            raise
         except Exception as exc:
             last_err = exc
 
@@ -991,6 +994,8 @@ async def _s2cl_run(
 
     try:
         checklist = await _s2cl_decompose(vlm, prompt_url, seed)
+    except APIError:
+        raise
     except Exception as exc:
         logger.error(f"s2cl decompose failed: {exc!r}")
         return {"decompose_failed": True, "score_a": 0, "score_b": 0, "gap": 0, "choice": "draw"}
@@ -1000,6 +1005,8 @@ async def _s2cl_run(
             _s2cl_verify(vlm, prompt_url, grid_a, checklist, seed + 100),
             _s2cl_verify(vlm, prompt_url, grid_b, checklist, seed + 200),
         )
+    except APIError:
+        raise
     except Exception as exc:
         logger.error(f"s2cl verify failed: {exc!r}")
         return {

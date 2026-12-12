@@ -4,7 +4,7 @@ from pathlib import Path
 
 import httpx
 from loguru import logger
-from openai import AsyncOpenAI
+from openai import APIError, AsyncOpenAI
 from subnet_common.competition.generations import GenerationResult
 from subnet_common.competition.match_report import DuelReport, DuelWinner, MatchReport
 from subnet_common.graceful_shutdown import GracefulShutdown
@@ -137,6 +137,8 @@ async def _evaluate_prompt(
         )
         duel.winner = winner
         duel.detail = detail
+    except APIError:
+        raise
     except Exception as e:
         logger.exception(f"duel evaluation failed for {stem}: {e}")
     return duel
