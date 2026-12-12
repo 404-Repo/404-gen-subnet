@@ -3,7 +3,7 @@ from datetime import datetime
 
 import httpx
 from loguru import logger
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, AuthenticationError, PermissionDeniedError
 from pod_gateway.runpod import PodProvider, RunPodClient
 from subnet_common.competition.state import RoundStage, require_state
 from subnet_common.git_batcher import GitBatcher
@@ -55,9 +55,9 @@ async def judge_iteration(
     logger.info(f"Commit: {ref[:10]}, state: {state}")
 
     pod = JudgePod(provider, settings, state.current_round) if provider is not None else None
-    if pod is not None:
-        await pod.reconcile(duels=state.stage == RoundStage.DUELS)
     if state.stage != RoundStage.DUELS:
+        if pod is not None:
+            await pod.terminate()
         return state.next_stage_eta
 
     async def get_openai() -> AsyncOpenAI:
@@ -73,8 +73,13 @@ async def judge_iteration(
         settings=settings,
         discord=discord,
     )
-    finalized = await runner.run(shutdown)
-    if pod is not None and finalized:
+    try:
+        left_duels = await runner.run(shutdown)
+    except (AuthenticationError, PermissionDeniedError):
+        if pod is not None:
+            await pod.terminate()
+        raise
+    if pod is not None and left_duels:
         await pod.terminate()
     return state.next_stage_eta
 

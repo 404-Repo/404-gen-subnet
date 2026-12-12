@@ -218,16 +218,21 @@ Set all four variables in the judge service environment or its `.env` file.
 | `JUDGE_GPU_ID` | RunPod GPU type ID for a single GPU |
 | `JUDGE_POD_API_KEY` | Dedicated vLLM key matching the template secret |
 
-During `DUELS`, the first uncached match requiring the model starts one Pod.
+During `DUELS`, the first uncached prompt with rendered views on both sides
+starts one Pod. Matches with no comparable views use the missing-preview rules.
 The judge waits for the expected model at
 `https://<pod-id>-8000.proxy.runpod.net/v1/models` before scoring.
 `JUDGE_POD_STARTUP_TIMEOUT` defaults to 1200 seconds. A timeout terminates the
 Pod and leaves the match unscored for retry.
+If vLLM rejects the credentials (HTTP 401 or 403), the judge terminates the
+Pod and waits for a restart. Correct the key before restarting the service.
 
 The Pod stays available through validation and source audit. The judge terminates
-it after committing the winner and `FINALIZING` or `PAUSED`. Each poll checks
-RunPod inventory, recovers the current round's Pod after a restart and retries
-cleanup even if the next round has begun. Reserve names of the form
+it after committing the winner and `FINALIZING` or `PAUSED`. An external pause
+or round change ends judging at the next state check. The judge recovers a
+running Pod before requesting another one and retries failed cleanup on later
+polls. Rounds without inference can commit their winner before contacting
+RunPod. Reserve names of the form
 `judge-<repository-and-branch-hash>-r<round>` for this service. Termination
 discards the Pod's local storage.
 

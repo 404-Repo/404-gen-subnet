@@ -5,7 +5,7 @@ import hashlib
 import re
 
 from loguru import logger
-from openai import APIError, AsyncOpenAI
+from openai import APIError, AsyncOpenAI, AuthenticationError, PermissionDeniedError
 from pod_gateway.runpod import PodProvider, ProviderUnavailable
 from pydantic import BaseModel, ValidationError
 from subnet_common.graceful_shutdown import GracefulShutdown
@@ -29,13 +29,15 @@ class JudgePod:
         self._settings = settings
         scope = f"{settings.github_repo.lower()}:{settings.github_branch}"
         self._prefix = f"judge-{hashlib.sha256(scope.encode()).hexdigest()[:16]}-r"
+        self._round_num = round_num
         self._name = f"{self._prefix}{round_num}"
         self._pod: Pod | None = None
 
     async def reconcile(self, *, duels: bool) -> None:
         """Recover the current round's Pod and retire leftover Pods for this competition branch."""
         for pod in await asyncio.to_thread(self._provider.list, fresh=True):
-            if not re.fullmatch(rf"{self._prefix}[0-9]+", pod.name):
+            match = re.fullmatch(rf"{self._prefix}([0-9]+)", pod.name)
+            if not match or int(match[1]) > self._round_num:
                 continue
             if (
                 duels
@@ -56,7 +58,10 @@ class JudgePod:
         logger.info("Terminated judge Pod {}", pod.id)
 
     async def terminate(self) -> None:
-        if self._pod is not None:
+        if self._pod is None:
+            # A restarted judge can finish from cached matches without calling ensure_ready.
+            await self.reconcile(duels=False)
+        else:
             await self._delete(self._pod)
             self._pod = None
 
@@ -64,6 +69,9 @@ class JudgePod:
         """Do not let a cold or misconfigured model produce duel results."""
         if shutdown.should_stop:
             raise asyncio.CancelledError
+        if self._pod is not None:
+            return
+        await self.reconcile(duels=True)
         if self._pod is None:
             logger.info("Requesting judge Pod {} with one {}", self._name, self._settings.gpu_id)
             pod = await asyncio.to_thread(
@@ -88,6 +96,8 @@ class JudgePod:
                     try:
                         response = await probe.models.with_raw_response.list()
                         models = _ModelList.model_validate_json(response.content)
+                    except (AuthenticationError, PermissionDeniedError):
+                        raise
                     except (APIError, ValidationError) as error:
                         logger.debug("Waiting for judge Pod {} ({})", self._pod.id, type(error).__name__)
                     else:

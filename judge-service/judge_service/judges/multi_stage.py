@@ -53,7 +53,6 @@ import numpy as np
 from loguru import logger
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field, ValidationError
-from subnet_common.competition.generations import GenerationResult
 from subnet_common.competition.match_report import DuelWinner
 
 
@@ -1482,16 +1481,14 @@ async def evaluate_duel(
     http: httpx.AsyncClient,
     sem: asyncio.Semaphore,
     prompt_url: str,
-    left_gen: GenerationResult,
-    right_gen: GenerationResult,
+    left_views: str,
+    right_views: str,
     seed: int,
     log_id: str = "",
 ) -> tuple[DuelWinner, dict]:
     """Run the full multi-stage pipeline. Returns (winner, detail).
 
-    `detail` carries per-stage scores (no `issues` text, no full responses) and is
-    intended to be persisted on `DuelReport.detail`. Missing-preview short-circuits
-    return early with a draw/win-by-default and a slim detail payload.
+    `detail` carries per-stage scores and is persisted on `DuelReport.detail`.
 
     `log_id` is a free-form context tag (typically `"<stem> / <left> vs <right>"`) used
     only for log lines. Per-stage entry/exit is logged at DEBUG with stage-local elapsed;
@@ -1506,19 +1503,6 @@ async def evaluate_duel(
     """
     detail: dict[str, Any] = {}
     duel_start = asyncio.get_running_loop().time()
-
-    # Preview-existence gate.
-    left_views = left_gen.views
-    right_views = right_gen.views
-    if not left_views and not right_views:
-        logger.debug(f"{log_id}: winner=DRAW (no previews on either side)")
-        return DuelWinner.DRAW, {**detail, "reason": "no previews on either side"}
-    if not left_views:
-        logger.debug(f"{log_id}: winner=RIGHT (no preview from left)")
-        return DuelWinner.RIGHT, {**detail, "reason": "no preview from left"}
-    if not right_views:
-        logger.debug(f"{log_id}: winner=LEFT (no preview from right)")
-        return DuelWinner.LEFT, {**detail, "reason": "no preview from right"}
 
     # Kick off the explain call up front — runs concurrent with the whole pipeline so
     # its latency is hidden under whatever stage decides. Awaited at every return path.

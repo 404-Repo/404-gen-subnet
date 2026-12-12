@@ -8,11 +8,9 @@ Run available matches while checks are pending. Finalize the round once
 every miner in the surviving chain of winners has passed both checks.
 """
 
-from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from loguru import logger
-from openai import AsyncOpenAI
 from subnet_common.competition.config import require_competition_config
 from subnet_common.competition.generations import get_generations
 from subnet_common.competition.leader import require_leader_state
@@ -25,6 +23,7 @@ from subnet_common.competition.source_audit import AuditResult, get_source_audit
 from subnet_common.competition.state import (
     CompetitionState,
     RoundStage,
+    require_state,
     update_competition_state,
 )
 from subnet_common.competition.submissions import MinerSubmission, require_submissions
@@ -40,7 +39,7 @@ from subnet_common.github import GitHubClient
 from subnet_common.graceful_shutdown import GracefulShutdown
 
 from judge_service.discord import DiscordNotifier
-from judge_service.match_execution import run_match
+from judge_service.match_execution import GetOpenAI, run_match
 from judge_service.models import MatchOutcome
 from judge_service.settings import Settings
 from judge_service.timeline import Timeline, candidate_rejection_reason, render_timeline
@@ -53,7 +52,7 @@ class RoundRunner:
         self,
         git_batcher: GitBatcher,
         state: CompetitionState,
-        get_openai: Callable[[], Awaitable[AsyncOpenAI]],
+        get_openai: GetOpenAI,
         submissions: dict[str, MinerSubmission],
         seed: int,
         prompts: list[str],
@@ -101,7 +100,7 @@ class RoundRunner:
         cls,
         git_batcher: GitBatcher,
         state: CompetitionState,
-        get_openai: Callable[[], Awaitable[AsyncOpenAI]],
+        get_openai: GetOpenAI,
         settings: Settings,
         discord: DiscordNotifier,
     ) -> "RoundRunner":
@@ -139,7 +138,7 @@ class RoundRunner:
         )
 
     async def run(self, shutdown: GracefulShutdown) -> bool:
-        """Return True only after committing the winner and leaving DUELS."""
+        """Return True when this round has left DUELS, including an operator pause."""
         if not self._hotkeys:
             await self._finalize(winner="leader", reason="No submissions found")
             return True
@@ -157,13 +156,13 @@ class RoundRunner:
             logger.info("Waiting for the complete leader baseline")
             return False
 
-        await self._reload_external_state()
-        await self._run_qualification(shutdown)
+        if not await self._run_qualification(shutdown):
+            return True
 
         reload_needed = False
         while not shutdown.should_stop:
-            if reload_needed:
-                await self._reload_external_state()
+            if reload_needed and not await self._reload_external_state():
+                return True
 
             state = self._derive_state()
             await self._announce_if_changed(state)
@@ -194,19 +193,26 @@ class RoundRunner:
         await self._git_batcher.flush()
         return False
 
-    async def _reload_external_state(self) -> None:
-        """Reload validation results and source audits. Read errors propagate to the service loop."""
+    async def _reload_external_state(self) -> bool:
+        """Read verdicts only while the same round is still in DUELS."""
         await self._git_batcher.flush()
         await self._git_batcher.refresh_base_sha()
+        current = await require_state(self._git, ref=self._ref)
+        if current.current_round != self._round_num or current.stage != RoundStage.DUELS:
+            logger.info("Leaving round {} after an external state change: {}", self._round_num, current)
+            return False
 
         self._validation_results = await get_validation_results(git=self._git, round_num=self._round_num, ref=self._ref)
         audits = await get_source_audits(git=self._git, round_num=self._round_num, ref=self._ref)
         self._source_audits = {a.hotkey: a for a in audits}
+        return True
 
-    async def _run_qualification(self, shutdown: GracefulShutdown) -> None:
+    async def _run_qualification(self, shutdown: GracefulShutdown) -> bool:
         """Run leader-vs-miner matches to populate the match matrix. Idempotent: cached
         matches are no-ops. Validation requests for chain members happen in the main loop.
         """
+        if not await self._reload_external_state():
+            return False
         for hotkey in self._hotkeys:
             if shutdown.should_stop:
                 break
@@ -216,9 +222,10 @@ class RoundRunner:
             ):
                 continue
             match = await self._ensure_match("leader", hotkey, shutdown)
-            if not match.from_cache:
-                await self._reload_external_state()
+            if not match.from_cache and not await self._reload_external_state():
+                return False
         logger.info("Qualification matches complete")
+        return True
 
     def _derive_state(self) -> Timeline:
         return Timeline.derive(
@@ -307,7 +314,7 @@ class RoundRunner:
             return MatchOutcome(left=left, right=right, margin=-1.0)
 
         report = await run_match(
-            openai=await self._get_openai(),
+            get_openai=self._get_openai,
             prompts=self._prompts,
             seed=self._seed,
             left_gens=left_gens,

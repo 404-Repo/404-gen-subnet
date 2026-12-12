@@ -6,12 +6,13 @@ import pytest
 from openai import AsyncOpenAI
 from pod_gateway.runpod import PodProvider, ProviderUnavailable, RunPodClient
 from pydantic import SecretStr, ValidationError
-from subnet_common.competition.match_report import MatchReport
+from subnet_common.competition.match_report import DuelWinner
 from subnet_common.competition.state import CompetitionState, RoundStage
 from subnet_common.graceful_shutdown import GracefulShutdown
 from subnet_common.testing import MockGitHubClient
 from subnet_common.witness.models import Pod
 
+import main
 from judge_service.discord import NULL_DISCORD_NOTIFIER
 from judge_service.judge_iteration import judge_iteration, run_judge_iteration
 from judge_service.judges.multi_stage import MODEL
@@ -92,14 +93,16 @@ async def test_one_pod_until_round_commit(managed: Settings, pause: bool) -> Non
         events.append("ready")
         return httpx.Response(200, json={"data": [{"id": MODEL}]})
 
-    async def score(*, openai: AsyncOpenAI, left: str, right: str, **kwargs: object) -> MatchReport:
-        assert str(openai.base_url) == "https://pod123-8000.proxy.runpod.net/v1/"
+    outcomes = iter([DuelWinner.RIGHT, DuelWinner.RIGHT, DuelWinner.DRAW, DuelWinner.DRAW])
+
+    async def score(*, vlm: AsyncOpenAI, **kwargs: object) -> tuple[DuelWinner, dict]:
+        assert str(vlm.base_url) == "https://pod123-8000.proxy.runpod.net/v1/"
         assert "ready" in events
-        events.append("match")
-        return MatchReport(left=left, right=right, score=1, margin=1 if right == HK_A else 0, duels=[])
+        events.append("duel")
+        return next(outcomes), {}
 
     async def wait(timeout: float) -> bool:
-        if "match" in events:
+        if "duel" in events:
             assert "delete" not in events
             events.append("verify")
             _deliver_passes(git, HK_A)
@@ -109,14 +112,14 @@ async def test_one_pod_until_round_commit(managed: Settings, pause: bool) -> Non
         patch("judge_service.judge_iteration.GitHubClient") as github,
         patch.object(RunPodClient, "http_client", return_value=httpx.Client(transport=httpx.MockTransport(runpod))),
         patch.object(httpx.AsyncHTTPTransport, "handle_async_request", side_effect=models),
-        patch("judge_service.round_runner.run_match", side_effect=score),
+        patch("judge_service.match_execution.evaluate_duel", side_effect=score),
         patch.object(shutdown, "wait", side_effect=wait),
     ):
         github.return_value.__aenter__.return_value = git
         await run_judge_iteration(managed, shutdown, NULL_DISCORD_NOTIFIER)
 
     assert events.count("create") == 1
-    assert events.count("match") == 2
+    assert events.count("duel") == 4
     assert events[-3:] == ["verify", "delete", "confirm"]
 
 
@@ -133,9 +136,8 @@ async def test_restart_reuses_pod_and_retries_unconfirmed_cleanup(managed: Setti
     provider.get.side_effect = [POD, None]
     other = Pod("other", "judge-eeeeeeeeeeeeeeee-r1", "vllm", "RUNNING", {})
     provider.list.return_value = [POD, other]
-    report = MatchReport(left="leader", right=HK_A, score=0, margin=0, duels=[])
     with (
-        patch("judge_service.round_runner.run_match", return_value=report) as score,
+        patch("judge_service.match_execution.evaluate_duel", return_value=(DuelWinner.DRAW, {})) as score,
         patch.object(
             httpx.AsyncHTTPTransport,
             "handle_async_request",
@@ -149,7 +151,7 @@ async def test_restart_reuses_pod_and_retries_unconfirmed_cleanup(managed: Setti
             git.files["state.json"] = CompetitionState(current_round=2, stage=RoundStage.OPEN).model_dump_json()
             await judge_iteration(git, client, managed, GracefulShutdown(), NULL_DISCORD_NOTIFIER, provider)
 
-    score.assert_awaited_once()
+    assert score.await_count == 2
     provider.create.assert_not_called()
     assert [call.args for call in provider.delete.call_args_list] == [(POD.id,), (POD.id,)]
 
@@ -184,7 +186,7 @@ async def test_readiness_timeout_releases_pod_without_scoring(managed: Settings,
     git = _duels([HK_A])
     with (
         patch.object(httpx.AsyncHTTPTransport, "handle_async_request", return_value=httpx.Response(503)),
-        patch("judge_service.round_runner.run_match") as score,
+        patch("judge_service.match_execution.evaluate_duel") as score,
         pytest.raises(ProviderUnavailable, match="timed out"),
     ):
         async with AsyncOpenAI(api_key="test-model") as client:
@@ -192,6 +194,80 @@ async def test_readiness_timeout_releases_pod_without_scoring(managed: Settings,
     score.assert_not_awaited()
     provider.delete.assert_called_once_with(POD.id)
     assert not git.committed
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_bad_credentials_release_pod_and_wait_for_restart(managed: Settings, provider: Mock, status: int) -> None:
+    git = _duels([HK_A])
+    provider.list.return_value = []
+    provider.create.return_value = POD
+    shutdown = GracefulShutdown()
+    with (
+        patch.object(main, "Settings", return_value=managed),
+        patch.object(main, "setup_logging"),
+        patch.object(main, "GracefulShutdown", return_value=shutdown),
+        patch.object(shutdown, "setup_signal_handlers"),
+        patch.object(shutdown, "wait", side_effect=lambda timeout=None: shutdown.request_shutdown()) as wait,
+        patch("judge_service.judge_iteration.GitHubClient") as github,
+        patch("judge_service.judge_iteration.RunPodClient", return_value=provider),
+        patch.object(httpx.AsyncHTTPTransport, "handle_async_request", return_value=httpx.Response(status)),
+    ):
+        github.return_value.__aenter__.return_value = git
+        await main.main()
+    wait.assert_awaited_once_with()
+    provider.create.assert_called_once()
+    provider.delete.assert_called_once_with(POD.id)
+    assert not git.committed
+
+
+@pytest.mark.parametrize("number, stage", [(1, RoundStage.PAUSED), (2, RoundStage.DUELS)])
+async def test_external_transition_during_verification_releases_only_old_pod(
+    managed: Settings, provider: Mock, number: int, stage: RoundStage
+) -> None:
+    git = _duels([HK_A])
+    git.files["rounds/1/matches_matrix.csv"] = f"left,right,margin\nleader,{HK_A},1.0"
+    shutdown = GracefulShutdown()
+    changed = CompetitionState(current_round=number, stage=stage).model_dump_json()
+
+    async def advance(timeout: float) -> bool:
+        git.files["state.json"] = changed
+        _deliver_passes(git, HK_A)
+        return False
+
+    if number == 2:
+        provider.list.return_value.append(Pod("new", "judge-94bafc07fa280ac6-r2", "vllm", "RUNNING", {}))
+    with patch.object(shutdown, "wait", side_effect=advance):
+        await judge_iteration(git, AsyncMock(), managed, shutdown, NULL_DISCORD_NOTIFIER, provider)
+    assert git.files["state.json"] == changed
+    assert "rounds/1/winner.json" not in git.committed
+    provider.delete.assert_called_once_with(POD.id)
+
+
+@pytest.mark.parametrize("miners", [[], [HK_A]])
+async def test_inventory_outage_delays_cleanup_only(managed: Settings, provider: Mock, miners: list[str]) -> None:
+    git = _duels(miners)
+    if miners:
+        git.files["rounds/1/matches_matrix.csv"] = f"left,right,margin\nleader,{HK_A},0.0"
+    provider.list.side_effect = ProviderUnavailable("inventory offline")
+    with pytest.raises(ProviderUnavailable, match="inventory offline"):
+        await judge_iteration(git, AsyncMock(), managed, GracefulShutdown(), NULL_DISCORD_NOTIFIER, provider)
+    assert "rounds/1/winner.json" in git.committed
+    assert CompetitionState.model_validate_json(git.files["state.json"]).stage == RoundStage.FINALIZING
+    provider.create.assert_not_called()
+
+
+async def test_disjoint_views_resolve_without_a_gpu(managed: Settings, provider: Mock) -> None:
+    git = _duels([HK_A])
+    provider.list.return_value = []
+    for hotkey, missing in [("leader", "p0"), (HK_A, "p1")]:
+        path = f"rounds/1/{hotkey}/generated.json"
+        generations = json.loads(git.files[path])
+        generations[missing] = {"failure_reason": "generation failed"}
+        git.files[path] = json.dumps(generations)
+    await judge_iteration(git, AsyncMock(), managed, GracefulShutdown(), NULL_DISCORD_NOTIFIER, provider)
+    report = json.loads(git.committed[f"rounds/1/{HK_A}/duels_leader.json"])
+    assert [duel["winner"] for duel in report["duels"]] == ["right", "left"]
+    provider.create.assert_not_called()
 
 
 def test_incomplete_pod_settings_do_not_use_fixed_endpoint() -> None:
