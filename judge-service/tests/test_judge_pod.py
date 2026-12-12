@@ -1,3 +1,4 @@
+import asyncio
 import json
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -202,6 +203,21 @@ async def test_no_gpu_with_no_submissions_or_missing_baseline(
     assert ("rounds/1/winner.json" in git.committed) == (not miners)
 
 
+async def test_shutdown_during_inventory_prevents_allocation(managed: Settings, provider: Mock) -> None:
+    shutdown = GracefulShutdown()
+
+    def inventory(*, fresh: bool) -> list[Pod]:
+        shutdown.request_shutdown()
+        return []
+
+    provider.list.side_effect = inventory
+    provider.create.return_value = POD
+    async with AsyncOpenAI(api_key="test-model") as client:
+        with pytest.raises(asyncio.CancelledError):
+            await judge_iteration(_duels([HK_A]), client, managed, shutdown, NULL_DISCORD_NOTIFIER, provider)
+    provider.create.assert_not_called()
+
+
 async def test_readiness_timeout_releases_pod_without_scoring(managed: Settings, provider: Mock) -> None:
     managed.pod_startup_timeout_seconds = 1
     git = _duels([HK_A])
@@ -245,18 +261,36 @@ async def test_inference_failure_after_readiness_leaves_match_unscored(
     assert CompetitionState.model_validate_json(git.files["state.json"]).stage == RoundStage.DUELS
 
 
-@pytest.mark.parametrize("status, ready", [(401, False), (403, False), (401, True)])
-async def test_bad_credentials_release_pod_and_wait_for_restart(
-    managed: Settings, provider: Mock, status: int, ready: bool
+@pytest.mark.parametrize(
+    "status, ready, retry_cleanup",
+    [(401, False, False), (403, False, False), (401, True, False), (401, False, True), (200, False, True)],
+)
+async def test_bad_configuration_releases_pod_and_waits_for_restart(
+    managed: Settings, provider: Mock, status: int, ready: bool, retry_cleanup: bool
 ) -> None:
     git = _duels([HK_A])
     provider.list.return_value = []
     provider.create.return_value = POD
+    if retry_cleanup:
+        provider.get.side_effect = [ProviderUnavailable("Confirmation unavailable"), None]
+    if status == 200:
+        managed.pod_startup_timeout_seconds = 3
     shutdown = GracefulShutdown()
+    waits: list[float | None] = []
+
+    async def wait(timeout: float | None = None) -> bool:
+        if timeout is not None and not provider.delete.called:
+            return await GracefulShutdown.wait(shutdown, timeout)
+        waits.append(timeout)
+        if timeout is None or len(waits) > 1:
+            shutdown.request_shutdown()
+        return shutdown.should_stop
 
     def vlm(request: httpx.Request) -> httpx.Response:
         if ready and request.url.path == "/v1/models":
             return httpx.Response(200, json={"data": [{"id": MODEL}]})
+        if status == 200:
+            return httpx.Response(200, json={"data": [{"id": "wrong-model"}]})
         return httpx.Response(status)
 
     with (
@@ -264,16 +298,16 @@ async def test_bad_credentials_release_pod_and_wait_for_restart(
         patch.object(main, "setup_logging"),
         patch.object(main, "GracefulShutdown", return_value=shutdown),
         patch.object(shutdown, "setup_signal_handlers"),
-        patch.object(shutdown, "wait", side_effect=lambda timeout=None: shutdown.request_shutdown()) as wait,
+        patch.object(shutdown, "wait", side_effect=wait),
         patch("judge_service.judge_iteration.GitHubClient") as github,
         patch("judge_service.judge_iteration.RunPodClient", return_value=provider),
         patch.object(httpx.AsyncHTTPTransport, "handle_async_request", side_effect=vlm),
     ):
         github.return_value.__aenter__.return_value = git
         await main.main()
-    wait.assert_awaited_once_with()
+    assert waits == ([managed.min_check_state_interval_seconds, None] if retry_cleanup else [None])
     provider.create.assert_called_once()
-    provider.delete.assert_called_once_with(POD.id)
+    assert [call.args for call in provider.delete.call_args_list] == [(POD.id,)] * (2 if retry_cleanup else 1)
     assert not git.committed
 
 

@@ -3,12 +3,11 @@ import sys
 from datetime import UTC, datetime
 
 from loguru import logger
-from openai import AuthenticationError, PermissionDeniedError
 from subnet_common.graceful_shutdown import GracefulShutdown
 from subnet_common.utils import calculate_wait_time, format_duration
 
 from judge_service.discord import DiscordNotifier, NullDiscordNotifier, WebhookDiscordNotifier
-from judge_service.judge_iteration import run_judge_iteration
+from judge_service.judge_iteration import CONFIGURATION_ERRORS, run_judge_iteration
 from judge_service.settings import Settings
 
 
@@ -44,10 +43,7 @@ async def main() -> None:
             next_stage_eta = await run_judge_iteration(settings=settings, shutdown=shutdown, discord=discord)
         except asyncio.CancelledError:
             break
-        except (AuthenticationError, PermissionDeniedError):
-            error = RuntimeError("vLLM rejected the judge credentials. Correct the key and restart the judge.")
-            logger.error(str(error))
-            await discord.notify_cycle_error(error)
+        except CONFIGURATION_ERRORS:
             await shutdown.wait()
             break
         except Exception as e:

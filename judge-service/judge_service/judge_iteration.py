@@ -11,9 +11,12 @@ from subnet_common.github import GitHubClient
 from subnet_common.graceful_shutdown import GracefulShutdown
 
 from judge_service.discord import DiscordNotifier
-from judge_service.judge_pod import JudgePod
+from judge_service.judge_pod import JudgePod, WrongJudgeModel
 from judge_service.round_runner import RoundRunner
 from judge_service.settings import Settings
+
+
+CONFIGURATION_ERRORS = (AuthenticationError, PermissionDeniedError, WrongJudgeModel)
 
 
 async def run_judge_iteration(
@@ -75,9 +78,16 @@ async def judge_iteration(
     )
     try:
         left_duels = await runner.run(shutdown)
-    except (AuthenticationError, PermissionDeniedError):
+    except CONFIGURATION_ERRORS as exc:
+        error = (
+            exc
+            if isinstance(exc, WrongJudgeModel)
+            else RuntimeError("vLLM rejected the judge credentials. Correct the key and restart the judge.")
+        )
+        logger.error(str(error))
+        await discord.notify_cycle_error(error)
         if pod is not None:
-            await pod.terminate()
+            await pod.terminate_before_restart(shutdown)
         raise
     if pod is not None and left_duels:
         await pod.terminate()

@@ -23,6 +23,10 @@ class _ModelList(BaseModel):
     data: list[_ServedModel]
 
 
+class WrongJudgeModel(RuntimeError):
+    """The Pod served a different model through the startup deadline."""
+
+
 class JudgePod:
     def __init__(self, provider: PodProvider, settings: Settings, round_num: int) -> None:
         self._provider = provider
@@ -65,6 +69,17 @@ class JudgePod:
             await self._delete(self._pod)
             self._pod = None
 
+    async def terminate_before_restart(self, shutdown: GracefulShutdown) -> None:
+        """A configuration error stops the polling loop, so retry cleanup here."""
+        while True:
+            try:
+                await self.terminate()
+                return
+            except ProviderUnavailable as error:
+                logger.error("Judge Pod cleanup failed, retrying: {}", error)
+                if await shutdown.wait(timeout=self._settings.min_check_state_interval_seconds):
+                    return
+
     async def ensure_ready(self, client: AsyncOpenAI, shutdown: GracefulShutdown) -> None:
         """Do not let a cold or misconfigured model produce duel results."""
         if shutdown.should_stop:
@@ -72,6 +87,8 @@ class JudgePod:
         if self._pod is not None:
             return
         await self.reconcile(duels=True)
+        if shutdown.should_stop:
+            raise asyncio.CancelledError
         if self._pod is None:
             logger.info("Requesting judge Pod {} with one {}", self._name, self._settings.gpu_id)
             pod = await asyncio.to_thread(
@@ -90,6 +107,7 @@ class JudgePod:
 
         client.base_url = f"https://{self._pod.id}-8000.proxy.runpod.net/v1"
         probe = client.with_options(timeout=10, max_retries=0)
+        wrong_model = False
         try:
             async with asyncio.timeout(self._settings.pod_startup_timeout_seconds):
                 while not shutdown.should_stop:
@@ -103,9 +121,14 @@ class JudgePod:
                     else:
                         if any(model.id == MODEL for model in models.data):
                             return
+                        wrong_model = bool(models.data)
                         logger.warning("Judge Pod {} is not serving {}", self._pod.id, MODEL)
                     await shutdown.wait(timeout=10)
         except TimeoutError:
+            if wrong_model:
+                raise WrongJudgeModel(
+                    f"vLLM did not serve {MODEL}. Check the RunPod template and restart the judge."
+                ) from None
             await self.terminate()
             raise ProviderUnavailable(f"Judge Pod {self._name} timed out waiting for {MODEL}") from None
         raise asyncio.CancelledError
