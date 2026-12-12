@@ -19,6 +19,10 @@ from judge_service.settings import Settings
 CONFIGURATION_ERRORS = (AuthenticationError, PermissionDeniedError, WrongJudgeModel)
 
 
+class _RoundChanged(Exception):
+    """The round left DUELS while vLLM was starting."""
+
+
 async def run_judge_iteration(
     settings: Settings, shutdown: GracefulShutdown, discord: DiscordNotifier
 ) -> datetime | None:
@@ -64,8 +68,11 @@ async def judge_iteration(
         return state.next_stage_eta
 
     async def get_openai() -> AsyncOpenAI:
-        if pod is not None:
+        if pod is not None and not pod.active:
             await pod.ensure_ready(openai, shutdown)
+            current = await require_state(git, ref=settings.github_branch)
+            if current.current_round != state.current_round or current.stage != RoundStage.DUELS:
+                raise _RoundChanged
         return openai
 
     git_batcher = await GitBatcher.create(git=git, branch=settings.github_branch, base_sha=ref)
@@ -77,7 +84,10 @@ async def judge_iteration(
         discord=discord,
     )
     try:
-        left_duels = await runner.run(shutdown)
+        left_duels = await runner.run(shutdown, on_idle=pod.cleanup_previous if pod else None)
+    except _RoundChanged:
+        logger.info("Leaving round {} after an external state change during Pod startup", state.current_round)
+        left_duels = True
     except CONFIGURATION_ERRORS as exc:
         error = (
             exc

@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import re
+from collections.abc import AsyncIterator
 
 from loguru import logger
 from openai import APIError, AsyncOpenAI, AuthenticationError, PermissionDeniedError
@@ -37,12 +38,26 @@ class JudgePod:
         self._name = f"{self._prefix}{round_num}"
         self._pod: Pod | None = None
 
-    async def reconcile(self, *, duels: bool) -> None:
-        """Recover the current round's Pod and retire leftover Pods for this competition branch."""
+    @property
+    def active(self) -> bool:
+        return self._pod is not None
+
+    async def _owned_pods(self) -> AsyncIterator[Pod]:
         for pod in await asyncio.to_thread(self._provider.list, fresh=True):
             match = re.fullmatch(rf"{self._prefix}([0-9]+)", pod.name)
-            if not match or int(match[1]) > self._round_num:
-                continue
+            if match and int(match[1]) <= self._round_num:
+                yield pod
+
+    async def cleanup_previous(self) -> None:
+        """Retire older Pods while this round is waiting without inference."""
+        if not self.active:
+            async for pod in self._owned_pods():
+                if pod.name != self._name:
+                    await self._delete(pod)
+
+    async def reconcile(self, *, duels: bool) -> None:
+        """Recover the current round's Pod and retire leftover Pods for this competition branch."""
+        async for pod in self._owned_pods():
             if (
                 duels
                 and pod.name == self._name
@@ -111,6 +126,7 @@ class JudgePod:
         try:
             async with asyncio.timeout(self._settings.pod_startup_timeout_seconds):
                 while not shutdown.should_stop:
+                    wrong_model = False
                     try:
                         response = await probe.models.with_raw_response.list()
                         models = _ModelList.model_validate_json(response.content)

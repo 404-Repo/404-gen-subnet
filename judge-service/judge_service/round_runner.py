@@ -8,6 +8,7 @@ Run available matches while checks are pending. Finalize the round once
 every miner in the surviving chain of winners has passed both checks.
 """
 
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from loguru import logger
@@ -132,7 +133,7 @@ class RoundRunner:
             discord=discord,
         )
 
-    async def run(self, shutdown: GracefulShutdown) -> bool:
+    async def run(self, shutdown: GracefulShutdown, *, on_idle: Callable[[], Awaitable[None]] | None = None) -> bool:
         """Return True when this round has left DUELS, including an operator pause."""
         if not self._hotkeys:
             await self._finalize(winner="leader", reason="No submissions found")
@@ -149,6 +150,8 @@ class RoundRunner:
             )
         ):
             logger.info("Waiting for the complete leader baseline")
+            if on_idle is not None:
+                await on_idle()
             return False
 
         if not await self._run_qualification(shutdown):
@@ -182,6 +185,8 @@ class RoundRunner:
 
             logger.info("All work complete; awaiting external verification")
             await self._git_batcher.flush()
+            if on_idle is not None:
+                await on_idle()
             await shutdown.wait(timeout=self._settings.max_check_state_interval_seconds)
             reload_needed = True
 

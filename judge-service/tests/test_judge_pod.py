@@ -203,6 +203,28 @@ async def test_no_gpu_with_no_submissions_or_missing_baseline(
     assert ("rounds/1/winner.json" in git.committed) == (not miners)
 
 
+@pytest.mark.parametrize("waiting_for", ["baseline", "verification"])
+async def test_idle_duels_clean_up_previous_round_only(managed: Settings, provider: Mock, waiting_for: str) -> None:
+    git = _world([HK_A])
+    git.files = {path.replace("rounds/1/", "rounds/2/"): value for path, value in git.files.items()}
+    git.files["state.json"] = CompetitionState(current_round=2, stage=RoundStage.DUELS).model_dump_json()
+    if waiting_for == "baseline":
+        del git.files["rounds/2/leader/generated.json"]
+    else:
+        git.files["rounds/2/matches_matrix.csv"] = f"left,right,margin\nleader,{HK_A},1.0"
+    provider.list.return_value.append(Pod("current", "judge-94bafc07fa280ac6-r2", "vllm", "RUNNING", {}))
+    shutdown = GracefulShutdown()
+
+    def wait(timeout: float) -> None:
+        provider.delete.assert_called_once_with(POD.id)
+        shutdown.request_shutdown()
+
+    with patch.object(shutdown, "wait", side_effect=wait):
+        await judge_iteration(git, AsyncMock(), managed, shutdown, NULL_DISCORD_NOTIFIER, provider)
+    provider.delete.assert_called_once_with(POD.id)
+    provider.create.assert_not_called()
+
+
 async def test_shutdown_during_inventory_prevents_allocation(managed: Settings, provider: Mock) -> None:
     shutdown = GracefulShutdown()
 
@@ -216,6 +238,49 @@ async def test_shutdown_during_inventory_prevents_allocation(managed: Settings, 
         with pytest.raises(asyncio.CancelledError):
             await judge_iteration(_duels([HK_A]), client, managed, shutdown, NULL_DISCORD_NOTIFIER, provider)
     provider.create.assert_not_called()
+
+
+@pytest.mark.parametrize("number, stage", [(1, RoundStage.PAUSED), (2, RoundStage.DUELS)])
+async def test_round_change_during_startup_stops_before_scoring(
+    managed: Settings, provider: Mock, number: int, stage: RoundStage
+) -> None:
+    git = _duels([HK_A])
+    shutdown = GracefulShutdown()
+    changed = CompetitionState(current_round=number, stage=stage).model_dump_json()
+
+    def advance(timeout: float) -> bool:
+        git.ref_sha = "changed"
+        git.files["state.json"] = changed
+        return False
+
+    responses = [httpx.Response(502), httpx.Response(200, json={"data": [{"id": MODEL}]})]
+    with (
+        patch.object(shutdown, "wait", side_effect=advance),
+        patch.object(httpx.AsyncHTTPTransport, "handle_async_request", side_effect=responses),
+        patch("judge_service.match_execution.evaluate_duel", return_value=(DuelWinner.DRAW, {})) as score,
+    ):
+        async with AsyncOpenAI(api_key="test-model") as client:
+            await judge_iteration(git, client, managed, shutdown, NULL_DISCORD_NOTIFIER, provider)
+    score.assert_not_awaited()
+    assert not git.committed
+    assert git.files["state.json"] == changed
+    provider.delete.assert_called_once_with(POD.id)
+
+
+@pytest.mark.parametrize("outage", [httpx.Response(503), httpx.Response(200, text="starting")])
+async def test_outage_after_temporary_model_mismatch_is_retryable(
+    managed: Settings, provider: Mock, outage: httpx.Response
+) -> None:
+    shutdown = GracefulShutdown()
+    responses = [httpx.Response(200, json={"data": [{"id": "other-model"}]}), outage]
+    with (
+        patch.object(shutdown, "wait", side_effect=[False, TimeoutError]),
+        patch.object(httpx.AsyncHTTPTransport, "handle_async_request", side_effect=responses),
+        pytest.raises(ProviderUnavailable, match="timed out"),
+    ):
+        async with AsyncOpenAI(api_key="test-model") as client:
+            await judge_iteration(_duels([HK_A]), client, managed, shutdown, NULL_DISCORD_NOTIFIER, provider)
+    provider.delete.assert_called_once_with(POD.id)
 
 
 async def test_readiness_timeout_releases_pod_without_scoring(managed: Settings, provider: Mock) -> None:

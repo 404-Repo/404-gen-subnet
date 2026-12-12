@@ -221,7 +221,8 @@ Set all four variables in the judge service environment or its `.env` file.
 During `DUELS`, the first uncached prompt with rendered views on both sides
 starts one Pod. Matches with no comparable views use the missing-preview rules.
 The judge waits for the expected model at
-`https://<pod-id>-8000.proxy.runpod.net/v1/models` before scoring.
+`https://<pod-id>-8000.proxy.runpod.net/v1/models` and checks that the same
+round is still in `DUELS` before scoring.
 `JUDGE_POD_STARTUP_TIMEOUT` defaults to 1200 seconds. If the endpoint stays
 unavailable, the judge terminates the Pod and retries on a later cycle.
 If vLLM rejects the credentials (HTTP 401 or 403) or still lists only other
@@ -231,9 +232,10 @@ and waits for a restart. Correct the key or template before restarting.
 The Pod stays available through validation and source audit. The judge terminates
 it after saving the winner and `FINALIZING` or `PAUSED` in one Git commit.
 An external pause or round change ends judging at the next state check.
-The judge recovers a running Pod before requesting another one and retries
-failed cleanup on later polls. Rounds without inference can commit their
-winner before contacting RunPod. Reserve names of the form
+The judge recovers a running Pod before requesting another one. It retries
+cleanup of older Pods even while waiting for the leader baseline or verification.
+Rounds ready to finalize from cached matches can commit their winner before
+contacting RunPod. Reserve names of the form
 `judge-<repository-and-branch-hash>-r<round>` for this service. Termination
 discards the Pod's local storage.
 
