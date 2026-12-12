@@ -438,7 +438,8 @@ def _s2cl_build_verify_user_prompt(checklist: PromptChecklist) -> str:
 
 
 class _ChatCompletion(BaseModel):
-    content: str = Field(validation_alias=AliasPath("choices", 0, "message", "content"))
+    content: str | None = Field(validation_alias=AliasPath("choices", 0, "message", "content"))
+    finish_reason: str | None = Field(default=None, validation_alias=AliasPath("choices", 0, "finish_reason"))
 
 
 async def _safe_chat_json(
@@ -474,11 +475,14 @@ async def _safe_chat_json(
                 seed=attempt_seed,
             )
             try:
-                text = _ChatCompletion.model_validate_json(response.content).content
-            except ValidationError:
+                completion = _ChatCompletion.model_validate_json(response.content)
+                if completion.content is None and completion.finish_reason != "length":
+                    raise ValueError("Missing completion text")
+            except ValueError:
                 raise APIResponseValidationError(
                     response.http_response, body=None, message="vLLM returned an invalid chat completion"
                 ) from None
+            text = completion.content or ""
             parsed = _parse_or_repair(text, response_model)
             if parsed is not None:
                 if attempt > 0:

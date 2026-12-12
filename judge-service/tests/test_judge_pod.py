@@ -239,6 +239,7 @@ async def test_readiness_timeout_releases_pod_without_scoring(managed: Settings,
         (httpx.Response(503, json={"error": {"message": "Model unavailable"}}), InternalServerError),
         (httpx.Response(200, text="<html>Backend unavailable</html>"), APIResponseValidationError),
         (httpx.Response(200, json={"error": {"message": "Model unavailable"}}), APIResponseValidationError),
+        (httpx.Response(200, json={"choices": [{"message": {"content": None}}]}), APIResponseValidationError),
     ],
 )
 async def test_inference_failure_after_readiness_leaves_match_unscored(

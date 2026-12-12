@@ -1,10 +1,14 @@
+import json
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
+from openai import AsyncOpenAI
 from subnet_common.competition.generations import GenerationResult
 from subnet_common.competition.match_report import DuelWinner, MatchReport
 from subnet_common.graceful_shutdown import GracefulShutdown
 
+from judge_service.judges.multi_stage import _s4_ask_per_angle
 from judge_service.match_execution import run_match
 
 
@@ -15,6 +19,22 @@ def _gen(views: str | None = "https://cdn/preview") -> GenerationResult:
 
 def _winners(report: MatchReport) -> dict[str, DuelWinner]:
     return {d.name: d.winner for d in report.duels}
+
+
+async def test_truncated_completion_retries_with_a_new_seed() -> None:
+    seeds: list[int] = []
+
+    def vlm(request: httpx.Request) -> httpx.Response:
+        seeds.append(json.loads(request.content)["seed"])
+        if len(seeds) == 1:
+            return httpx.Response(200, json={"choices": [{"finish_reason": "length", "message": {"content": None}}]})
+        content = json.dumps({"verdict": "garbage", "reason": "distorted"})
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": content}}]})
+
+    async with AsyncOpenAI(api_key="test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(vlm))) as client:
+        verdict = await _s4_ask_per_angle(client, "https://cdn/front.png", "https://cdn/left.png", "left", 42)
+    assert verdict == "garbage"
+    assert len(seeds) == 2 and seeds[0] != seeds[1]
 
 
 async def _run(
