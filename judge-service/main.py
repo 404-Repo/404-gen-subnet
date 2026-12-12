@@ -1,6 +1,6 @@
 import asyncio
 import sys
-from datetime import datetime
+from datetime import UTC, datetime
 
 from loguru import logger
 from subnet_common.graceful_shutdown import GracefulShutdown
@@ -48,6 +48,9 @@ async def main() -> None:
         except Exception as e:
             logger.exception(f"Judge cycle failed with {e}")
             await discord.notify_cycle_error(e)
+            if settings.runpod_api_key is not None:
+                # Retry failed provisioning or cleanup at the minimum polling interval.
+                next_stage_eta = datetime.now(UTC)
 
         wait_seconds = calculate_wait_time(
             eta=next_stage_eta,

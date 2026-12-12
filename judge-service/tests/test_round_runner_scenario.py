@@ -171,7 +171,7 @@ async def _run_round(
     runner = await RoundRunner.create(
         git_batcher=git_batcher,
         state=CompetitionState(current_round=1, stage=RoundStage.DUELS),
-        openai=AsyncMock(),
+        get_openai=AsyncMock(),
         settings=settings,
         discord=discord,
     )

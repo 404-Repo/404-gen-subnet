@@ -200,6 +200,46 @@ poetry poe test
 
 ## Running
 
+Configure `GITHUB_TOKEN`, `GITHUB_REPO` and optionally `GITHUB_BRANCH` (default
+`main`). Run one judge per competition branch.
+
+### On-demand RunPod GPU
+
+Use a RunPod Pod template that starts vLLM on `0.0.0.0:8000`, serves
+`zai-org/GLM-4.6V-Flash` as `glm-4.6v-flash` and requires a dedicated API key.
+Configure [`VLLM_API_KEY`](https://docs.vllm.ai/en/stable/configuration/env_vars/)
+in the template using a [RunPod secret](https://docs.runpod.io/pods/templates/secrets).
+Set all four variables in the judge service environment or its `.env` file.
+
+| Variable | Value |
+|---|---|
+| `RUNPOD_PROVIDER_API_KEY` | RunPod API key with permission to list, create, read and terminate Pods |
+| `JUDGE_POD_TEMPLATE_ID` | ID of the vLLM Pod template |
+| `JUDGE_GPU_ID` | RunPod GPU type ID for a single GPU |
+| `JUDGE_POD_API_KEY` | Dedicated vLLM key matching the template secret |
+
+During `DUELS`, the first uncached match requiring the model starts one Pod.
+The judge waits for the expected model at
+`https://<pod-id>-8000.proxy.runpod.net/v1/models` before scoring.
+`JUDGE_POD_STARTUP_TIMEOUT` defaults to 1200 seconds. A timeout terminates the
+Pod and leaves the match unscored for retry.
+
+The Pod stays available through validation and source audit. The judge terminates
+it after committing the winner and `FINALIZING` or `PAUSED`. Each poll checks
+RunPod inventory, recovers the current round's Pod after a restart and retries
+cleanup even if the next round has begun. Reserve names of the form
+`judge-<repository-and-branch-hash>-r<round>` for this service. Termination
+discards the Pod's local storage.
+
+### Fixed vLLM endpoint
+
+Leave all four RunPod settings unset and configure `OPENAI_BASE_URL` and
+`OPENAI_API_KEY` to use an independently managed endpoint. The judge never
+terminates that endpoint. When switching to on-demand GPUs, retire any existing
+always-on Pod separately.
+
+### Start the service
+
 ```bash
 poetry run python main.py
 ```

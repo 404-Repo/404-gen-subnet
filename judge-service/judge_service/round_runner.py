@@ -8,6 +8,7 @@ Run available matches while checks are pending. Finalize the round once
 every miner in the surviving chain of winners has passed both checks.
 """
 
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from loguru import logger
@@ -52,7 +53,7 @@ class RoundRunner:
         self,
         git_batcher: GitBatcher,
         state: CompetitionState,
-        openai: AsyncOpenAI,
+        get_openai: Callable[[], Awaitable[AsyncOpenAI]],
         submissions: dict[str, MinerSubmission],
         seed: int,
         prompts: list[str],
@@ -64,7 +65,7 @@ class RoundRunner:
     ) -> None:
         self._git_batcher = git_batcher
         self._state = state
-        self._openai = openai
+        self._get_openai = get_openai
         self._submissions = submissions
         self._hotkeys = list(submissions)
         self._seed = seed
@@ -100,7 +101,7 @@ class RoundRunner:
         cls,
         git_batcher: GitBatcher,
         state: CompetitionState,
-        openai: AsyncOpenAI,
+        get_openai: Callable[[], Awaitable[AsyncOpenAI]],
         settings: Settings,
         discord: DiscordNotifier,
     ) -> "RoundRunner":
@@ -126,7 +127,7 @@ class RoundRunner:
         return cls(
             git_batcher=git_batcher,
             state=state,
-            openai=openai,
+            get_openai=get_openai,
             submissions=submissions,
             seed=seed,
             prompts=prompts,
@@ -137,12 +138,11 @@ class RoundRunner:
             discord=discord,
         )
 
-    async def run(self, shutdown: GracefulShutdown) -> None:
-        """Main loop. Each tick: reload, derive state, push newsletter on change,
-        request validation for chain members, finalize OR run next unit of work."""
+    async def run(self, shutdown: GracefulShutdown) -> bool:
+        """Return True only after committing the winner and leaving DUELS."""
         if not self._hotkeys:
             await self._finalize(winner="leader", reason="No submissions found")
-            return
+            return True
 
         baseline = await get_generations(self._git, self._round_num, "leader", ref=self._ref)
         expected = {Path(prompt).stem for prompt in self._prompts}
@@ -155,7 +155,7 @@ class RoundRunner:
             )
         ):
             logger.info("Waiting for the complete leader baseline")
-            return
+            return False
 
         await self._reload_external_state()
         await self._run_qualification(shutdown)
@@ -172,7 +172,7 @@ class RoundRunner:
 
             if state.is_finalized:
                 await self._finalize(winner=state.winner)
-                return
+                return True
 
             if state.next_match is not None:
                 defender, challenger = state.next_match
@@ -192,6 +192,7 @@ class RoundRunner:
             reload_needed = True
 
         await self._git_batcher.flush()
+        return False
 
     async def _reload_external_state(self) -> None:
         """Reload validation results and source audits. Read errors propagate to the service loop."""
@@ -306,7 +307,7 @@ class RoundRunner:
             return MatchOutcome(left=left, right=right, margin=-1.0)
 
         report = await run_match(
-            openai=self._openai,
+            openai=await self._get_openai(),
             prompts=self._prompts,
             seed=self._seed,
             left_gens=left_gens,
@@ -364,6 +365,7 @@ class RoundRunner:
 
         next_stage = RoundStage.PAUSED if self._settings.pause_on_stage_end else RoundStage.FINALIZING
         logger.info(f"Transitioning to {next_stage.value}: {reason}")
+        await update_competition_state(self._git_batcher, self._state.model_copy(update={"stage": next_stage}))
+        if not await self._git_batcher.flush():
+            raise RuntimeError(f"Could not commit finalization for round {self._round_num}")
         self._state.stage = next_stage
-        await update_competition_state(self._git_batcher, self._state)
-        await self._git_batcher.flush()

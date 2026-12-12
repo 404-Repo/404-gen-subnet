@@ -1,14 +1,17 @@
+from contextlib import AsyncExitStack
 from datetime import datetime
 
 import httpx
 from loguru import logger
 from openai import AsyncOpenAI
+from pod_gateway.runpod import PodProvider, RunPodClient
 from subnet_common.competition.state import RoundStage, require_state
 from subnet_common.git_batcher import GitBatcher
 from subnet_common.github import GitHubClient
 from subnet_common.graceful_shutdown import GracefulShutdown
 
 from judge_service.discord import DiscordNotifier
+from judge_service.judge_pod import JudgePod
 from judge_service.round_runner import RoundRunner
 from judge_service.settings import Settings
 
@@ -17,12 +20,18 @@ async def run_judge_iteration(
     settings: Settings, shutdown: GracefulShutdown, discord: DiscordNotifier
 ) -> datetime | None:
     """Entry point: creates I/O dependencies and delegates to judge_iteration."""
-    async with GitHubClient(
-        repo=settings.github_repo,
-        token=settings.github_token.get_secret_value(),
-    ) as git:
-        openai = _create_openai_client(settings)
-        return await judge_iteration(git=git, openai=openai, settings=settings, shutdown=shutdown, discord=discord)
+    async with (
+        GitHubClient(repo=settings.github_repo, token=settings.github_token.get_secret_value()) as git,
+        _create_openai_client(settings) as openai,
+        AsyncExitStack() as stack,
+    ):
+        provider = None
+        if settings.runpod_api_key is not None:
+            http = stack.enter_context(RunPodClient.http_client())
+            provider = RunPodClient(settings.runpod_api_key.get_secret_value(), http)
+        return await judge_iteration(
+            git=git, openai=openai, settings=settings, shutdown=shutdown, discord=discord, provider=provider
+        )
 
 
 async def judge_iteration(
@@ -31,6 +40,7 @@ async def judge_iteration(
     settings: Settings,
     shutdown: GracefulShutdown,
     discord: DiscordNotifier,
+    provider: PodProvider | None = None,
 ) -> datetime | None:
     """Run one judge cycle.
 
@@ -44,28 +54,41 @@ async def judge_iteration(
     state = await require_state(git, ref=ref)
     logger.info(f"Commit: {ref[:10]}, state: {state}")
 
+    pod = JudgePod(provider, settings, state.current_round) if provider is not None else None
+    if pod is not None:
+        await pod.reconcile(duels=state.stage == RoundStage.DUELS)
     if state.stage != RoundStage.DUELS:
         return state.next_stage_eta
+
+    async def get_openai() -> AsyncOpenAI:
+        if pod is not None:
+            await pod.ensure_ready(openai, shutdown)
+        return openai
 
     git_batcher = await GitBatcher.create(git=git, branch=settings.github_branch, base_sha=ref)
     runner = await RoundRunner.create(
         git_batcher=git_batcher,
         state=state,
-        openai=openai,
+        get_openai=get_openai,
         settings=settings,
         discord=discord,
     )
-    await runner.run(shutdown)
+    finalized = await runner.run(shutdown)
+    if pod is not None and finalized:
+        await pod.terminate()
     return state.next_stage_eta
 
 
 def _create_openai_client(settings: Settings) -> AsyncOpenAI:
+    key = settings.pod_api_key or settings.openai_api_key
+    if key is None:
+        raise ValueError("Missing vLLM API key")
     # max_connections sized to comfortably exceed `max_concurrent_vlm_calls` so the sem is
     # the bottleneck, never the HTTP pool. Keepalive is generous since vLLM benefits from
     # warm prefix-cache hits across requests.
     return AsyncOpenAI(
         base_url=settings.openai_base_url,
-        api_key=settings.openai_api_key.get_secret_value(),
+        api_key=key.get_secret_value(),
         timeout=settings.openai_timeout_seconds,
         http_client=httpx.AsyncClient(limits=httpx.Limits(max_keepalive_connections=64, max_connections=128)),
     )
