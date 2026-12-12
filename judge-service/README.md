@@ -115,7 +115,7 @@ These are all produced upstream and live behind a CDN prefix; the judge fetches 
 - **Cheap before expensive.** Front prompt-match runs first because the front is the most informative angle and most obvious wins show up there immediately.
 - **Order-bias mirroring.** Every comparison is run twice with sides swapped (`A,B` and `B,A`). VLMs systematically prefer one position; averaging the two cancels that out. When the two answers disagree, the angle is treated as noise.
 - **Commit only on a real gap.** Each stage requires a minimum score gap before it picks a winner. Small differences are treated as draws and pass through to the next stage.
-- **Inference failures.** If a scoring request fails after the client's retries, the judge leaves the match unscored and retries it on a later cycle. Unparseable model output still falls back to a neutral score. Missing embeddings skip the relevant sub-judge, and the optional explanation can be omitted.
+- **Inference failures.** The judge leaves failed matches unscored. It retries temporary failures on a later cycle and waits for a restart after HTTP 400, 401, 403 or 422 from scoring. Unparseable model output still falls back to a neutral score. Missing embeddings skip the relevant sub-judge, and the optional explanation can be omitted.
 - **One stage runs no matter what.** Side guard (Stage 4) always runs at the end — see below.
 
 ### Stage 1 — Front prompt match
@@ -225,9 +225,10 @@ The judge waits for the expected model at
 round is still in `DUELS` before scoring.
 `JUDGE_POD_STARTUP_TIMEOUT` defaults to 1200 seconds. If the endpoint stays
 unavailable, the judge terminates the Pod and retries on a later cycle.
-If vLLM rejects the credentials (HTTP 401 or 403) or still lists only other
-models at the deadline, the judge retries Pod termination until confirmed
-and waits for a restart. Correct the key or template before restarting.
+If vLLM rejects a scoring request (HTTP 400 or 422), rejects the credentials
+(HTTP 401 or 403), or still lists only other models at the deadline, the judge
+retries Pod termination until confirmed and waits for a restart. Check the
+inputs, key or template before restarting.
 
 The Pod stays available through validation and source audit. The judge terminates
 it after saving the winner and `FINALIZING` or `PAUSED` in one Git commit.

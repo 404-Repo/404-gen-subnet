@@ -3,7 +3,7 @@ from datetime import datetime
 
 import httpx
 from loguru import logger
-from openai import AsyncOpenAI, AuthenticationError, PermissionDeniedError
+from openai import AsyncOpenAI, AuthenticationError, BadRequestError, PermissionDeniedError, UnprocessableEntityError
 from pod_gateway.runpod import PodProvider, RunPodClient
 from subnet_common.competition.state import RoundStage, require_state
 from subnet_common.git_batcher import GitBatcher
@@ -16,7 +16,13 @@ from judge_service.round_runner import RoundRunner
 from judge_service.settings import Settings
 
 
-CONFIGURATION_ERRORS = (AuthenticationError, PermissionDeniedError, WrongJudgeModel)
+CONFIGURATION_ERRORS = (
+    AuthenticationError,
+    PermissionDeniedError,
+    BadRequestError,
+    UnprocessableEntityError,
+    WrongJudgeModel,
+)
 
 
 class _RoundChanged(Exception):
@@ -89,11 +95,15 @@ async def judge_iteration(
         logger.info("Leaving round {} after an external state change during Pod startup", state.current_round)
         left_duels = True
     except CONFIGURATION_ERRORS as exc:
-        error = (
-            exc
-            if isinstance(exc, WrongJudgeModel)
-            else RuntimeError("vLLM rejected the judge credentials. Correct the key and restart the judge.")
-        )
+        if isinstance(exc, (BadRequestError, UnprocessableEntityError)):
+            error = RuntimeError(
+                f"vLLM rejected a scoring request (HTTP {exc.status_code}). "
+                "Check the inputs and model settings, then restart the judge."
+            )
+        elif isinstance(exc, WrongJudgeModel):
+            error = exc
+        else:
+            error = RuntimeError("vLLM rejected the judge credentials. Correct the key and restart the judge.")
         logger.error(str(error))
         await discord.notify_cycle_error(error)
         if pod is not None:

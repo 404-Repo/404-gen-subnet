@@ -329,11 +329,20 @@ async def test_inference_failure_after_readiness_leaves_match_unscored(
 
 @pytest.mark.parametrize(
     "status, ready, retry_cleanup",
-    [(401, False, False), (403, False, False), (401, True, False), (401, False, True), (200, False, True)],
+    [
+        (401, False, False),
+        (403, False, False),
+        (401, True, False),
+        (401, False, True),
+        (200, False, True),
+        (400, True, False),
+        (422, True, True),
+    ],
 )
 async def test_bad_configuration_releases_pod_and_waits_for_restart(
     managed: Settings, provider: Mock, status: int, ready: bool, retry_cleanup: bool
 ) -> None:
+    managed.discord_webhook_url = None
     git = _duels([HK_A])
     provider.list.return_value = []
     provider.create.return_value = POD
@@ -345,7 +354,7 @@ async def test_bad_configuration_releases_pod_and_waits_for_restart(
     waits: list[float | None] = []
 
     async def wait(timeout: float | None = None) -> bool:
-        if timeout is not None and not provider.delete.called:
+        if status == 200 and timeout is not None and not provider.delete.called:
             return await GracefulShutdown.wait(shutdown, timeout)
         waits.append(timeout)
         if timeout is None or len(waits) > 1:
@@ -362,6 +371,7 @@ async def test_bad_configuration_releases_pod_and_waits_for_restart(
     with (
         patch.object(main, "Settings", return_value=managed),
         patch.object(main, "setup_logging"),
+        patch.object(main.NullDiscordNotifier, "notify_cycle_error") as notify,
         patch.object(main, "GracefulShutdown", return_value=shutdown),
         patch.object(shutdown, "setup_signal_handlers"),
         patch.object(shutdown, "wait", side_effect=wait),
@@ -372,6 +382,9 @@ async def test_bad_configuration_releases_pod_and_waits_for_restart(
         github.return_value.__aenter__.return_value = git
         await main.main()
     assert waits == ([managed.min_check_state_interval_seconds, None] if retry_cleanup else [None])
+    if status in (400, 422):
+        notify.assert_awaited_once()
+        assert f"HTTP {status}" in str(notify.await_args.args[0])
     provider.create.assert_called_once()
     assert [call.args for call in provider.delete.call_args_list] == [(POD.id,)] * (2 if retry_cleanup else 1)
     assert not git.committed
