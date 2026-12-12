@@ -17,15 +17,10 @@ from subnet_common.competition.leader import require_leader_state
 from subnet_common.competition.match_matrix import MatchMatrix, get_match_matrix, save_match_matrix
 from subnet_common.competition.match_report import save_match_report
 from subnet_common.competition.prompts import require_prompts
-from subnet_common.competition.round_result import RoundResult, save_round_result
+from subnet_common.competition.round_result import RoundResult
 from subnet_common.competition.seed import require_seed_from_git
 from subnet_common.competition.source_audit import AuditResult, get_source_audits
-from subnet_common.competition.state import (
-    CompetitionState,
-    RoundStage,
-    require_state,
-    update_competition_state,
-)
+from subnet_common.competition.state import CompetitionState, RoundStage, require_state
 from subnet_common.competition.submissions import MinerSubmission, require_submissions
 from subnet_common.competition.validation import ValidationResult, get_validation_results
 from subnet_common.competition.validation_requests import (
@@ -193,13 +188,18 @@ class RoundRunner:
         await self._git_batcher.flush()
         return False
 
+    async def _duels_state(self) -> CompetitionState | None:
+        current = await require_state(self._git, ref=self._ref)
+        if current.current_round != self._round_num or current.stage != RoundStage.DUELS:
+            logger.info("Leaving round {} after an external state change: {}", self._round_num, current)
+            return None
+        return current
+
     async def _reload_external_state(self) -> bool:
         """Read verdicts only while the same round is still in DUELS."""
         await self._git_batcher.flush()
         await self._git_batcher.refresh_base_sha()
-        current = await require_state(self._git, ref=self._ref)
-        if current.current_round != self._round_num or current.stage != RoundStage.DUELS:
-            logger.info("Leaving round {} after an external state change: {}", self._round_num, current)
+        if await self._duels_state() is None:
             return False
 
         self._validation_results = await get_validation_results(git=self._git, round_num=self._round_num, ref=self._ref)
@@ -343,10 +343,26 @@ class RoundRunner:
         return match
 
     async def _finalize(self, winner: str, reason: str | None = None) -> None:
+        if not await self._git_batcher.flush():
+            raise RuntimeError(f"Could not save pending results for round {self._round_num}")
+        current = await self._duels_state()
+        if current is None:
+            return
+
         result = await self._resolve_winner(winner)
-        await save_round_result(self._git_batcher, self._round_num, result)
         finalize_reason = reason or f"Winner {result.winner_hotkey[:10]}"
-        await self._transition_to_next_stage(reason=finalize_reason)
+        current.stage = RoundStage.PAUSED if self._settings.pause_on_stage_end else RoundStage.FINALIZING
+        # A conflict must restart the cycle. The batcher would retry against an unchecked branch head.
+        await self._git.commit_files(
+            files={
+                f"rounds/{self._round_num}/winner.json": result.model_dump_json(indent=2),
+                "state.json": current.model_dump_json(indent=2),
+            },
+            message=f"Round {self._round_num}: {finalize_reason}, stage {current.stage.value}",
+            branch=self._git_batcher.branch,
+            base_sha=self._ref,
+        )
+        self._state.stage = current.stage
         await self._discord.notify_round_finalized(
             round_num=self._round_num, winner=result.winner_hotkey, reason=finalize_reason
         )
@@ -366,13 +382,3 @@ class RoundRunner:
             repo=leader.repo,
             commit=leader.commit,
         )
-
-    async def _transition_to_next_stage(self, reason: str) -> None:
-        """Transition to the next stage."""
-
-        next_stage = RoundStage.PAUSED if self._settings.pause_on_stage_end else RoundStage.FINALIZING
-        logger.info(f"Transitioning to {next_stage.value}: {reason}")
-        await update_competition_state(self._git_batcher, self._state.model_copy(update={"stage": next_stage}))
-        if not await self._git_batcher.flush():
-            raise RuntimeError(f"Could not commit finalization for round {self._round_num}")
-        self._state.stage = next_stage

@@ -161,12 +161,33 @@ async def test_commit_failure_keeps_pod_for_duels(managed: Settings, provider: M
     discord = AsyncMock()
     with (
         patch.object(git, "commit_files", side_effect=RuntimeError("Git offline")),
-        pytest.raises(RuntimeError, match="commit finalization"),
+        pytest.raises(RuntimeError, match="Git offline"),
     ):
         await judge_iteration(git, AsyncMock(), managed, GracefulShutdown(), discord, provider)
     assert CompetitionState.model_validate_json(git.files["state.json"]).stage == RoundStage.DUELS
     discord.notify_round_finalized.assert_not_awaited()
     provider.delete.assert_not_called()
+
+
+async def test_finalization_does_not_retry_over_a_new_round(managed: Settings, provider: Mock) -> None:
+    git = _duels([])
+    changed = CompetitionState(current_round=2, stage=RoundStage.OPEN).model_dump_json()
+    original_sha = git.ref_sha
+
+    async def commit(files: dict[str, str], message: str, branch: str, base_sha: str) -> str:
+        git.ref_sha = "new-round"
+        git.files["state.json"] = changed
+        if base_sha != git.ref_sha:
+            raise RuntimeError("Branch advanced")
+        return await MockGitHubClient.commit_files(git, files, message, branch, base_sha)
+
+    with patch.object(git, "commit_files", side_effect=commit) as write, pytest.raises(RuntimeError, match="advanced"):
+        await judge_iteration(git, AsyncMock(), managed, GracefulShutdown(), NULL_DISCORD_NOTIFIER, provider)
+    write.assert_awaited_once()
+    assert write.await_args.kwargs["base_sha"] == original_sha
+    assert set(write.await_args.kwargs["files"]) == {"rounds/1/winner.json", "state.json"}
+    assert git.files["state.json"] == changed
+    assert "rounds/1/winner.json" not in git.files
 
 
 @pytest.mark.parametrize("miners", [[], [HK_A]])
