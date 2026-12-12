@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
-from openai import AsyncOpenAI, InternalServerError
+from openai import APIError, APIResponseValidationError, AsyncOpenAI, InternalServerError
 from pod_gateway.runpod import PodProvider, ProviderUnavailable, RunPodClient
 from pydantic import SecretStr, ValidationError
 from subnet_common.competition.match_report import DuelWinner
@@ -217,17 +217,27 @@ async def test_readiness_timeout_releases_pod_without_scoring(managed: Settings,
     assert not git.committed
 
 
-async def test_inference_outage_after_readiness_leaves_match_unscored(managed: Settings, provider: Mock) -> None:
+@pytest.mark.parametrize(
+    "response, error",
+    [
+        (httpx.Response(503, json={"error": {"message": "Model unavailable"}}), InternalServerError),
+        (httpx.Response(200, text="<html>Backend unavailable</html>"), APIResponseValidationError),
+        (httpx.Response(200, json={"error": {"message": "Model unavailable"}}), APIResponseValidationError),
+    ],
+)
+async def test_inference_failure_after_readiness_leaves_match_unscored(
+    managed: Settings, provider: Mock, response: httpx.Response, error: type[APIError]
+) -> None:
     git = _duels([HK_A])
 
     def vlm(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/models":
             return httpx.Response(200, json={"data": [{"id": MODEL}]})
-        return httpx.Response(503, json={"error": {"message": "Model unavailable"}})
+        return response
 
     with (
         patch.object(httpx.AsyncHTTPTransport, "handle_async_request", side_effect=vlm),
-        pytest.raises(InternalServerError),
+        pytest.raises(error),
     ):
         async with AsyncOpenAI(api_key="test-model", max_retries=0) as client:
             await judge_iteration(git, client, managed, GracefulShutdown(), NULL_DISCORD_NOTIFIER, provider)
