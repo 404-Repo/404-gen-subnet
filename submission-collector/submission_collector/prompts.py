@@ -15,14 +15,14 @@ async def select_prompts(
     ref: str,
 ) -> list[str]:
     """Keep carryovers, draw half the round from v2 and fill the rest from v1."""
-    v1_pool = await _get_prompts(git, "prompts.txt", ref)
-    v2_pool = await _get_prompts(git, "prompts_v2.txt", ref)
+    v1_pool = _prompts_by_id(await _require_prompts(git, "prompts.txt", ref))
+    v2_pool = _prompts_by_id(await _require_prompts(git, "prompts_v2.txt", ref))
     rng = random.Random(seed)  # nosec B311 # noqa: S311
 
     previous = {}
     carryover = []
     if round_num > 0:
-        previous = await _get_prompts(git, f"rounds/{round_num - 1}/prompts.txt", ref)
+        previous = _prompts_by_id(await _require_prompts(git, f"rounds/{round_num - 1}/prompts.txt", ref))
         carryover = rng.sample(list(previous.values()), config.carryover_prompts)
 
     # Only carryovers may repeat the previous round.
@@ -35,16 +35,26 @@ async def select_prompts(
     return carryover + v2 + v1
 
 
-async def _get_prompts(git: GitHubClient, path: str, ref: str) -> dict[str, str]:
-    """Keep the first URL for each official prompt ID in file order."""
+async def _get_prompts(git: GitHubClient, path: str, ref: str) -> list[str] | None:
+    """Fetch prompts from the given path."""
     content = await git.get_file(path, ref=ref)
     if content is None:
-        raise FileNotFoundError(f"{path} not found")
+        return None
+    return [line.strip() for line in content.splitlines() if line.strip()]
 
+
+async def _require_prompts(git: GitHubClient, path: str, ref: str) -> list[str]:
+    """Fetch prompts, raising if not found."""
+    prompts = await _get_prompts(git, path, ref)
+    if prompts is None:
+        raise FileNotFoundError(f"{path} not found")
+    return prompts
+
+
+def _prompts_by_id(urls: list[str]) -> dict[str, str]:
+    """Keep the first URL for each official prompt ID in file order."""
     prompts: dict[str, str] = {}
-    for line in content.splitlines():
-        url = line.strip()
-        if url:
-            prompt_id = PurePosixPath(unquote(urlsplit(url).path)).stem
-            prompts.setdefault(prompt_id, url)
+    for url in urls:
+        prompt_id = PurePosixPath(unquote(urlsplit(url).path)).stem
+        prompts.setdefault(prompt_id, url)
     return prompts
