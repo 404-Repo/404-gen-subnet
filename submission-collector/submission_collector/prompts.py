@@ -1,4 +1,6 @@
 import random
+from pathlib import PurePosixPath
+from urllib.parse import unquote, urlsplit
 
 from loguru import logger
 from subnet_common.competition.config import CompetitionConfig
@@ -12,45 +14,45 @@ async def select_prompts(
     seed: int,
     ref: str,
 ) -> list[str]:
-    """Select prompts for the round: carryover from previous plus new from pool."""
-    all_prompts = await _require_prompts(git, round_num=None, ref=ref)
-
-    if round_num > 0 and config.carryover_prompts > 0:
-        previous_prompts = await _require_prompts(git, round_num - 1, ref=ref)
-    else:
-        previous_prompts = []
+    """Keep carryovers, draw half the round from the new pool and fill the rest from the old pool."""
+    old_pool = await _get_prompts(git, "prompts.txt", ref)
+    new_pool = await _get_prompts(git, "prompts_new.txt", ref, optional=True)
+    previous = {}
+    if round_num > 0 and (config.carryover_prompts > 0 or new_pool):
+        previous = await _get_prompts(
+            git, f"rounds/{round_num - 1}/prompts.txt", ref, optional=config.carryover_prompts == 0
+        )
 
     rng = random.Random(seed)  # nosec B311 # noqa: S311
+    total = config.prompts_per_round
+    carryover = _sample_up_to(rng, list(previous.values()), min(config.carryover_prompts, total))
+    remaining = total - len(carryover)
 
-    if config.carryover_prompts > 0:
-        carryover = _sample_up_to(rng, previous_prompts, config.carryover_prompts)
-    else:
-        carryover = []
+    # An ID in both pools belongs to the new pool. Only carryovers may repeat the previous round.
+    new_candidates = [url for key, url in new_pool.items() if key not in previous]
+    old_candidates = [url for key, url in old_pool.items() if key not in previous and key not in new_pool]
+    new_count = min(total // 2, remaining)
+    new = _sample_up_to(rng, new_candidates, max(new_count, remaining - len(old_candidates)))
+    old = _sample_up_to(rng, old_candidates, remaining - len(new))
 
-    carryover_set = set(carryover)
-    pool = [p for p in all_prompts if p not in carryover_set]
-    new_count = config.prompts_per_round - len(carryover)
-    new = _sample_up_to(rng, pool, new_count)
-
-    logger.info(f"Selected {len(carryover)} carryover + {len(new)} new prompts")
-    return carryover + new
+    logger.info(f"Selected {len(carryover)} carryover + {len(new)} new + {len(old)} old prompts")
+    return carryover + new + old
 
 
-async def _get_prompts(git: GitHubClient, round_num: int | None, ref: str) -> list[str] | None:
-    """Fetch prompts for a round, or global pool if round_num is None."""
-    path = "prompts.txt" if round_num is None else f"rounds/{round_num}/prompts.txt"
+async def _get_prompts(git: GitHubClient, path: str, ref: str, *, optional: bool = False) -> dict[str, str]:
+    """Keep the first URL for each official prompt ID in file order."""
     content = await git.get_file(path, ref=ref)
     if content is None:
-        return None
-    return [line.strip() for line in content.splitlines() if line.strip()]
-
-
-async def _require_prompts(git: GitHubClient, round_num: int | None, ref: str) -> list[str]:
-    """Fetch prompts, raising if not found."""
-    prompts = await _get_prompts(git, round_num, ref)
-    if prompts is None:
-        path = "prompts.txt" if round_num is None else f"rounds/{round_num}/prompts.txt"
+        if optional:
+            return {}
         raise FileNotFoundError(f"{path} not found")
+
+    prompts: dict[str, str] = {}
+    for line in content.splitlines():
+        url = line.strip()
+        if url:
+            prompt_id = PurePosixPath(unquote(urlsplit(url).path)).stem
+            prompts.setdefault(prompt_id, url)
     return prompts
 
 
