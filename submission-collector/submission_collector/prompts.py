@@ -14,11 +14,11 @@ async def select_prompts(
     seed: int,
     ref: str,
 ) -> list[str]:
-    """Keep carryovers, draw half the round from the new pool and fill the rest from the old pool."""
-    old_pool = await _get_prompts(git, "prompts.txt", ref)
-    new_pool = await _get_prompts(git, "prompts_v2.txt", ref, optional=True)
+    """Keep carryovers, draw half the round from v2 and fill the rest from v1."""
+    v1_pool = await _get_prompts(git, "prompts.txt", ref)
+    v2_pool = await _get_prompts(git, "prompts_v2.txt", ref, optional=True)
     previous = {}
-    if round_num > 0 and (config.carryover_prompts > 0 or new_pool):
+    if round_num > 0 and (config.carryover_prompts > 0 or v2_pool):
         previous = await _get_prompts(
             git, f"rounds/{round_num - 1}/prompts.txt", ref, optional=config.carryover_prompts == 0
         )
@@ -28,15 +28,15 @@ async def select_prompts(
     carryover = _sample_up_to(rng, list(previous.values()), min(config.carryover_prompts, total))
     remaining = total - len(carryover)
 
-    # An ID in both pools belongs to the new pool. Only carryovers may repeat the previous round.
-    new_candidates = [url for key, url in new_pool.items() if key not in previous]
-    old_candidates = [url for key, url in old_pool.items() if key not in previous and key not in new_pool]
-    new_count = min(total // 2, remaining)
-    new = _sample_up_to(rng, new_candidates, max(new_count, remaining - len(old_candidates)))
-    old = _sample_up_to(rng, old_candidates, remaining - len(new))
+    # An ID in both pools belongs to v2. Only carryovers may repeat the previous round.
+    v2_candidates = [url for key, url in v2_pool.items() if key not in previous]
+    v1_candidates = [url for key, url in v1_pool.items() if key not in previous and key not in v2_pool]
+    v2_count = min(total // 2, remaining)
+    v2 = _sample_up_to(rng, v2_candidates, max(v2_count, remaining - len(v1_candidates)))
+    v1 = _sample_up_to(rng, v1_candidates, remaining - len(v2))
 
-    logger.info(f"Selected {len(carryover)} carryover + {len(new)} new + {len(old)} old prompts")
-    return carryover + new + old
+    logger.info(f"Selected {len(carryover)} carryover + {len(v2)} v2 + {len(v1)} v1 prompts")
+    return carryover + v2 + v1
 
 
 async def _get_prompts(git: GitHubClient, path: str, ref: str, *, optional: bool = False) -> dict[str, str]:
