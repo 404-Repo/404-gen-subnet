@@ -54,13 +54,16 @@ Reads and writes to the competition Git repository:
 |------|-----|----------------------------------------|
 | `state.json` | R/W | Current round and stage                |
 | `config.json` | R | Competition configuration and optional leader generation hotkey |
-| `prompts.txt` | R | Global prompt pool                     |
+| `prompts.txt` | R | Required v1 pool for the remaining prompts |
+| `prompts_v2.txt` | R | Required v2 pool for half of `prompts_per_round`, rounded down |
 | `rounds/{n}/schedule.json` | R | Round timing and storage prefix |
 | `rounds/{n}/seed.json` | W | Random seed for prompt selection       |
-| `rounds/{n}/prompts.txt` | W | Selected prompts for the round         |
+| `rounds/{n}/prompts.txt` | R/W | Selected prompts, read by the next round for carryovers and exclusions |
 | `rounds/{n}/submissions.json` | W | Admitted repo, exact commit, reveal block and round |
 | `rounds/{n}/{hotkey}/generated.json` | W | JS URL, preview prefix, size and failure status |
 | `rounds/{n}/leader/generated.json` | W | Collected leader baseline when configured |
+
+Round 0 draws from both pools without carryovers. Later rounds keep `carryover_prompts` from the previous round and exclude all previous IDs from the fresh draws. Each pool must supply its full share of unique prompts before the collector can publish the round.
 
 ## Development
 ```bash

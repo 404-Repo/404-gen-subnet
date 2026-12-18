@@ -38,6 +38,7 @@ async def test_admission_accepts_source_before_prompt_configuration(
     add_prompts(
         git, ["https://prompts.test/chair.png", "https://prompts.test/table.png", "https://prompts.test/lamp.png"]
     )
+    add_prompts(git, ["https://prompts.test/desk.png"], round_num=0)
     reveal = ((150, json.dumps({"repo": "owner/repo", "commit": "c" * 40})),)
     await collection_iteration(
         git=git,
