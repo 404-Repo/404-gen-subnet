@@ -16,7 +16,7 @@ async def select_prompts(
 ) -> list[str]:
     """Keep carryovers, draw half the round from the new pool and fill the rest from the old pool."""
     old_pool = await _get_prompts(git, "prompts.txt", ref)
-    new_pool = await _get_prompts(git, "prompts_new.txt", ref, optional=True)
+    new_pool = await _get_prompts(git, "prompts_v2.txt", ref, optional=True)
     previous = {}
     if round_num > 0 and (config.carryover_prompts > 0 or new_pool):
         previous = await _get_prompts(

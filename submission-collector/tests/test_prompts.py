@@ -89,7 +89,7 @@ async def test_round_mix_excludes_previous_prompts_from_both_pools(git: MockGitH
     new = [f"new-{i}" for i in range(100)]
     old = [f"old-{i}" for i in range(100)]
     add_prompts(git, previous, round_num=0)
-    git.files["prompts_new.txt"] = "\n".join(previous[:64] + new)
+    git.files["prompts_v2.txt"] = "\n".join(previous[:64] + new)
     add_prompts(git, previous[64:] + old)
     config = _config(prompts_per_round=128, carryover_prompts=32)
 
@@ -104,7 +104,7 @@ async def test_round_mix_excludes_previous_prompts_from_both_pools(git: MockGitH
 
 async def test_duplicate_prompt_ids_across_urls_and_pools_use_one_slot(git: MockGitHubClient) -> None:
     add_prompts(git, ["https://prev/a.png", "https://mirror/%61.png"], round_num=0)
-    git.files["prompts_new.txt"] = "https://new/a.png\nhttps://new/b.png\nhttps://new/b.png?v=2\nhttps://new/c.png"
+    git.files["prompts_v2.txt"] = "https://new/a.png\nhttps://new/b.png\nhttps://new/b.png?v=2\nhttps://new/c.png"
     add_prompts(git, [f"https://old/{name}.png" for name in "acddeef"])
 
     result = await select_prompts(git, 1, _config(6, 2), seed=42, ref=REF)
@@ -115,7 +115,7 @@ async def test_duplicate_prompt_ids_across_urls_and_pools_use_one_slot(git: Mock
 
 async def test_round_zero_splits_the_full_round_without_carryover(git: MockGitHubClient) -> None:
     add_prompts(git, POOL)
-    git.files["prompts_new.txt"] = "new-1\nnew-2\nnew-3"
+    git.files["prompts_v2.txt"] = "new-1\nnew-2\nnew-3"
 
     result = await select_prompts(git, 0, _config(5, 2), seed=42, ref=REF)
 
@@ -125,7 +125,7 @@ async def test_round_zero_splits_the_full_round_without_carryover(git: MockGitHu
 
 async def test_zero_carryover_with_new_pool_allows_missing_previous_round(git: MockGitHubClient) -> None:
     add_prompts(git, ["old"])
-    git.files["prompts_new.txt"] = "new-1\nnew-2\nnew-3"
+    git.files["prompts_v2.txt"] = "new-1\nnew-2\nnew-3"
 
     result = await select_prompts(git, 1, _config(4, 0), seed=42, ref=REF)
 
