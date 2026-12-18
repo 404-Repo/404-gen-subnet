@@ -391,6 +391,7 @@ per token represents $2 per million tokens.
 | `gpt-5.6-luna` | 0.20 | 1.20 | 0.40 | 1.80 |
 | `gpt-6.2-astra` | 8 | 40 | 16 | 60 |
 | `gpt-6.2-sol` | 2 | 10 | 4 | 15 |
+| `gpt-6.3-astra` | 8 | 40 | 16 | 60 |
 
 `long_context_above_input_tokens` is a pricing threshold for **one model request**,
 checked against `usage.input_tokens`, including images and conversation history.
@@ -422,6 +423,11 @@ Witness credential paths. Set `reasoning.effort` to `low` or higher. Access depe
 on your API project or your ChatGPT plan and workspace settings.
 [API guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.2-astra)
 · [Codex availability](https://learn.chatgpt.com/docs/pricing#feature-availability)
+
+For GPT-6.3 Astra, use `gpt-6.3-astra` with the
+[Responses API](https://developers.openai.com/api/docs/models/gpt-6.3-astra) or an
+[eligible Codex subscription](https://learn.chatgpt.com/docs/models).
+This model supports Standard and Fast. Ultrafast is unavailable.
 
 ### Calls and failures
 
