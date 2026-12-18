@@ -201,6 +201,9 @@ def test_subscription_cached_tokens_use_the_full_input_rate() -> None:
         ("gpt-6.2-sol", 3, "76"),
         ("gpt-6.2-sol", 272000, "544070"),
         ("gpt-6.2-sol", 272001, "1088109"),
+        ("gpt-6.3-astra", 3, "304"),
+        ("gpt-6.3-astra", 272000, "2176280"),
+        ("gpt-6.3-astra", 272001, "4352436"),
     ],
 )
 def test_supported_model_uses_competition_rates_for_capture_and_replay(

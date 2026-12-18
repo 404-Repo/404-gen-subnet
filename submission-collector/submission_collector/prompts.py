@@ -12,50 +12,38 @@ async def select_prompts(
     seed: int,
     ref: str,
 ) -> list[str]:
-    """Select prompts for the round: carryover from previous plus new from pool."""
-    all_prompts = await _require_prompts(git, round_num=None, ref=ref)
-
-    if round_num > 0 and config.carryover_prompts > 0:
-        previous_prompts = await _require_prompts(git, round_num - 1, ref=ref)
-    else:
-        previous_prompts = []
-
+    """Keep carryovers, draw half the round from v2 and fill the rest from v1."""
+    v1_pool = await _require_prompts(git, "prompts.txt", ref)
+    v2_pool = await _require_prompts(git, "prompts_v2.txt", ref)
     rng = random.Random(seed)  # nosec B311 # noqa: S311
 
-    if config.carryover_prompts > 0:
-        carryover = _sample_up_to(rng, previous_prompts, config.carryover_prompts)
-    else:
-        carryover = []
+    carryover = []
+    if round_num > 0:
+        previous = await _require_prompts(git, f"rounds/{round_num - 1}/prompts.txt", ref)
+        carryover = rng.sample(previous, config.carryover_prompts)
 
-    carryover_set = set(carryover)
-    pool = [p for p in all_prompts if p not in carryover_set]
-    new_count = config.prompts_per_round - len(carryover)
-    new = _sample_up_to(rng, pool, new_count)
+        previous_urls = set(previous)
+        v1_pool = [url for url in v1_pool if url not in previous_urls]
+        v2_pool = [url for url in v2_pool if url not in previous_urls]
 
-    logger.info(f"Selected {len(carryover)} carryover + {len(new)} new prompts")
-    return carryover + new
+    v2 = rng.sample(v2_pool, config.prompts_per_round // 2)
+    v1 = rng.sample(v1_pool, config.prompts_per_round - len(carryover) - len(v2))
+
+    logger.info(f"Selected {len(carryover)} carryover + {len(v2)} v2 + {len(v1)} v1 prompts")
+    return carryover + v2 + v1
 
 
-async def _get_prompts(git: GitHubClient, round_num: int | None, ref: str) -> list[str] | None:
-    """Fetch prompts for a round, or global pool if round_num is None."""
-    path = "prompts.txt" if round_num is None else f"rounds/{round_num}/prompts.txt"
+async def _get_prompts(git: GitHubClient, path: str, ref: str) -> list[str] | None:
+    """Fetch prompts from the given path."""
     content = await git.get_file(path, ref=ref)
     if content is None:
         return None
     return [line.strip() for line in content.splitlines() if line.strip()]
 
 
-async def _require_prompts(git: GitHubClient, round_num: int | None, ref: str) -> list[str]:
+async def _require_prompts(git: GitHubClient, path: str, ref: str) -> list[str]:
     """Fetch prompts, raising if not found."""
-    prompts = await _get_prompts(git, round_num, ref)
+    prompts = await _get_prompts(git, path, ref)
     if prompts is None:
-        path = "prompts.txt" if round_num is None else f"rounds/{round_num}/prompts.txt"
         raise FileNotFoundError(f"{path} not found")
     return prompts
-
-
-def _sample_up_to(rng: random.Random, items: list[str], k: int) -> list[str]:
-    """Sample up to k items, returning all if fewer available."""
-    if len(items) <= k:
-        return items
-    return rng.sample(items, k=k)

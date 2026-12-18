@@ -69,9 +69,12 @@ def add_config(git: MockGitHubClient, **kwargs) -> CompetitionConfig:
 
 
 def add_prompts(git: MockGitHubClient, prompts: list[str], round_num: int | None = None) -> None:
-    """Store prompts in the mock git (global pool if round_num is None)."""
-    path = "prompts.txt" if round_num is None else f"rounds/{round_num}/prompts.txt"
-    git.files[path] = "\n".join(prompts)
+    """Split global prompts between v1 and v2, or store a round's selected prompts."""
+    if round_num is None:
+        git.files["prompts.txt"] = "\n".join(prompts[::2])
+        git.files["prompts_v2.txt"] = "\n".join(prompts[1::2])
+    else:
+        git.files[f"rounds/{round_num}/prompts.txt"] = "\n".join(prompts)
 
 
 def make_commitment(
