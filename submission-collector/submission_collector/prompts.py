@@ -17,18 +17,17 @@ async def select_prompts(
     v2_pool = await _require_prompts(git, "prompts_v2.txt", ref)
     rng = random.Random(seed)  # nosec B311 # noqa: S311
 
-    previous_prompts = []
     carryover = []
     if round_num > 0:
-        previous_prompts = await _require_prompts(git, f"rounds/{round_num - 1}/prompts.txt", ref)
-        carryover = rng.sample(previous_prompts, config.carryover_prompts)
+        previous = await _require_prompts(git, f"rounds/{round_num - 1}/prompts.txt", ref)
+        carryover = rng.sample(previous, config.carryover_prompts)
 
-    # Only carryovers may repeat the previous round.
-    previous_urls = set(previous_prompts)
-    v2_candidates = [url for url in v2_pool if url not in previous_urls]
-    v1_candidates = [url for url in v1_pool if url not in previous_urls]
-    v2 = rng.sample(v2_candidates, config.prompts_per_round // 2)
-    v1 = rng.sample(v1_candidates, config.prompts_per_round - len(carryover) - len(v2))
+        previous_urls = set(previous)
+        v1_pool = [url for url in v1_pool if url not in previous_urls]
+        v2_pool = [url for url in v2_pool if url not in previous_urls]
+
+    v2 = rng.sample(v2_pool, config.prompts_per_round // 2)
+    v1 = rng.sample(v1_pool, config.prompts_per_round - len(carryover) - len(v2))
 
     logger.info(f"Selected {len(carryover)} carryover + {len(v2)} v2 + {len(v1)} v1 prompts")
     return carryover + v2 + v1
