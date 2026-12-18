@@ -63,7 +63,7 @@ Reads and writes to the competition Git repository:
 | `rounds/{n}/{hotkey}/generated.json` | W | JS URL, preview prefix, size and failure status |
 | `rounds/{n}/leader/generated.json` | W | Collected leader baseline when configured |
 
-Round 0 draws from both pools without carryovers. Later rounds keep `carryover_prompts` from the previous round and exclude all previous IDs from the fresh draws. Each pool must supply its full share of unique prompts before the collector can publish the round.
+Round 0 draws from both pools without carryovers. Later rounds keep `carryover_prompts` from the previous round and exclude that round's URLs from both fresh draws. List each prompt only once across the two pools and keep its URL stable.
 
 ## Development
 ```bash
