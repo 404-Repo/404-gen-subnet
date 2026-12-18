@@ -25,9 +25,9 @@ async def select_prompts(
         previous = await _get_prompts(git, f"rounds/{round_num - 1}/prompts.txt", ref)
         carryover = rng.sample(list(previous.values()), config.carryover_prompts)
 
-    # An ID in both pools belongs to v2. Only carryovers may repeat the previous round.
+    # Only carryovers may repeat the previous round.
     v2_candidates = [url for key, url in v2_pool.items() if key not in previous]
-    v1_candidates = [url for key, url in v1_pool.items() if key not in previous and key not in v2_pool]
+    v1_candidates = [url for key, url in v1_pool.items() if key not in previous]
     v2 = rng.sample(v2_candidates, config.prompts_per_round // 2)
     v1 = rng.sample(v1_candidates, config.prompts_per_round - len(carryover) - len(v2))
 
