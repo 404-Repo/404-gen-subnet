@@ -58,13 +58,13 @@ async def test_different_seed_gives_different_prompts(git: MockGitHubClient) -> 
 
 async def test_round_zero_has_no_carryover(git: MockGitHubClient) -> None:
     add_prompts(git, POOL)
-    config = _config(prompts_per_round=3, carryover_prompts=2)
+    config = _config(prompts_per_round=4, carryover_prompts=1)
 
     result = await select_prompts(git=git, round_num=0, config=config, seed=42, ref=REF)
 
-    # All 3 should come from the pool (no previous round)
-    assert len(result) == 3
-    assert all(p in POOL for p in result)
+    assert len(result) == 4
+    assert len(set(result) & set(git.files["prompts_v2.txt"].splitlines())) == 2
+    assert len(set(result) & set(git.files["prompts.txt"].splitlines())) == 2
 
 
 async def test_carryover_from_previous_round(git: MockGitHubClient) -> None:
@@ -83,26 +83,22 @@ async def test_carryover_from_previous_round(git: MockGitHubClient) -> None:
     assert len(new) == 2
 
 
-async def test_carryover_capped_by_previous_round_size(git: MockGitHubClient) -> None:
-    """If previous round had fewer prompts than carryover_prompts, take all of them."""
+async def test_insufficient_carryovers_raise(git: MockGitHubClient) -> None:
     add_prompts(git, POOL)
     add_prompts(git, ["only_one"], round_num=0)
-    config = _config(prompts_per_round=3, carryover_prompts=5)
+    config = _config(prompts_per_round=4, carryover_prompts=2)
 
-    result = await select_prompts(git=git, round_num=1, config=config, seed=42, ref=REF)
-
-    assert len(result) == 3
-    assert "only_one" in result
+    with pytest.raises(ValueError):
+        await select_prompts(git=git, round_num=1, config=config, seed=42, ref=REF)
 
 
-async def test_pool_smaller_than_requested(git: MockGitHubClient) -> None:
-    """If pool has fewer prompts than prompts_per_round, return all available."""
-    add_prompts(git, ["a", "b"])
-    config = _config(prompts_per_round=5)
+async def test_insufficient_v2_prompts_raise(git: MockGitHubClient) -> None:
+    add_prompts(git, POOL)
+    git.files["prompts_v2.txt"] = "only_one"
+    config = _config(prompts_per_round=4)
 
-    result = await select_prompts(git=git, round_num=0, config=config, seed=42, ref=REF)
-
-    assert result == ["a", "b"]
+    with pytest.raises(ValueError):
+        await select_prompts(git=git, round_num=0, config=config, seed=42, ref=REF)
 
 
 async def test_missing_global_pool_raises(git: MockGitHubClient) -> None:
@@ -120,12 +116,11 @@ async def test_missing_previous_round_prompts_raises(git: MockGitHubClient) -> N
         await select_prompts(git=git, round_num=1, config=config, seed=42, ref=REF)
 
 
-async def test_zero_carryover_skips_previous_round_fetch(git: MockGitHubClient) -> None:
-    """With carryover_prompts=0, previous round prompts are not fetched."""
+async def test_zero_carryover_excludes_previous_round(git: MockGitHubClient) -> None:
     add_prompts(git, POOL)
-    # No previous round prompts in git -- should not raise
-    config = _config(prompts_per_round=3, carryover_prompts=0)
+    add_prompts(git, POOL[:4], round_num=0)
+    config = _config(prompts_per_round=4, carryover_prompts=0)
 
     result = await select_prompts(git=git, round_num=1, config=config, seed=42, ref=REF)
 
-    assert len(result) == 3
+    assert set(result) == set(POOL[4:])
