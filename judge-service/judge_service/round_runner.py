@@ -41,6 +41,17 @@ from judge_service.settings import Settings
 from judge_service.timeline import Timeline, candidate_rejection_reason, render_timeline
 
 
+class RoundChanged(Exception):
+    """The competition advanced to another round or left DUELS."""
+
+
+async def require_duels_state(git: GitHubClient, ref: str, round_num: int) -> CompetitionState:
+    current = await require_state(git, ref=ref)
+    if current.current_round != round_num or current.stage != RoundStage.DUELS:
+        raise RoundChanged(f"Leaving round {round_num} after an external state change: {current}")
+    return current
+
+
 class RoundRunner:
     """Drive qualification, timeline matches, validation requests and finalization."""
 
@@ -134,7 +145,7 @@ class RoundRunner:
         )
 
     async def run(self, shutdown: GracefulShutdown, *, on_idle: Callable[[], Awaitable[None]] | None = None) -> bool:
-        """Return True when this round has left DUELS, including an operator pause."""
+        """Return True after finalization. An external stage or round change raises RoundChanged."""
         if not self._hotkeys:
             await self._finalize(winner="leader", reason="No submissions found")
             return True
@@ -154,13 +165,13 @@ class RoundRunner:
                 await on_idle()
             return False
 
-        if not await self._run_qualification(shutdown):
-            return True
+        await self._reload_external_state()
+        await self._run_qualification(shutdown)
 
         reload_needed = False
         while not shutdown.should_stop:
-            if reload_needed and not await self._reload_external_state():
-                return True
+            if reload_needed:
+                await self._reload_external_state()
 
             state = self._derive_state()
             await self._announce_if_changed(state)
@@ -193,31 +204,20 @@ class RoundRunner:
         await self._git_batcher.flush()
         return False
 
-    async def _duels_state(self) -> CompetitionState | None:
-        current = await require_state(self._git, ref=self._ref)
-        if current.current_round != self._round_num or current.stage != RoundStage.DUELS:
-            logger.info("Leaving round {} after an external state change: {}", self._round_num, current)
-            return None
-        return current
-
-    async def _reload_external_state(self) -> bool:
+    async def _reload_external_state(self) -> None:
         """Read verdicts only while the same round is still in DUELS."""
         await self._git_batcher.flush()
         await self._git_batcher.refresh_base_sha()
-        if await self._duels_state() is None:
-            return False
+        await require_duels_state(self._git, ref=self._ref, round_num=self._round_num)
 
         self._validation_results = await get_validation_results(git=self._git, round_num=self._round_num, ref=self._ref)
         audits = await get_source_audits(git=self._git, round_num=self._round_num, ref=self._ref)
         self._source_audits = {a.hotkey: a for a in audits}
-        return True
 
-    async def _run_qualification(self, shutdown: GracefulShutdown) -> bool:
+    async def _run_qualification(self, shutdown: GracefulShutdown) -> None:
         """Run leader-vs-miner matches to populate the match matrix. Idempotent: cached
         matches are no-ops. Validation requests for chain members happen in the main loop.
         """
-        if not await self._reload_external_state():
-            return False
         for hotkey in self._hotkeys:
             if shutdown.should_stop:
                 break
@@ -227,10 +227,9 @@ class RoundRunner:
             ):
                 continue
             match = await self._ensure_match("leader", hotkey, shutdown)
-            if not match.from_cache and not await self._reload_external_state():
-                return False
+            if not match.from_cache:
+                await self._reload_external_state()
         logger.info("Qualification matches complete")
-        return True
 
     def _derive_state(self) -> Timeline:
         return Timeline.derive(
@@ -350,9 +349,7 @@ class RoundRunner:
     async def _finalize(self, winner: str, reason: str | None = None) -> None:
         if not await self._git_batcher.flush():
             raise RuntimeError(f"Could not save pending results for round {self._round_num}")
-        current = await self._duels_state()
-        if current is None:
-            return
+        current = await require_duels_state(self._git, ref=self._ref, round_num=self._round_num)
 
         result = await self._resolve_winner(winner)
         finalize_reason = reason or f"Winner {result.winner_hotkey[:10]}"

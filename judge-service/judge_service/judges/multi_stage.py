@@ -490,9 +490,6 @@ async def _safe_chat_json(
                 return parsed
             last_err = ValueError(f"Unparseable VLM response: {text[:200]!r}")
         except APIError:
-            # The SDK handles request retries. Only the explanation is optional.
-            if isinstance(on_failure, IssuesSummary):
-                return on_failure
             raise
         except Exception as exc:
             last_err = exc
@@ -1382,7 +1379,7 @@ async def _explain_run(
 ) -> str:
     """One VLM call returning a short text comparing the two models' visible issues.
 
-    Failure-tolerant: a parse failure returns "" so the duel itself is unaffected.
+    Request or parsing failures leave the explanation empty.
     """
     messages: list[ChatCompletionMessageParam] = [
         {"role": "system", "content": EXPLAIN_SYSTEM_PROMPT},
@@ -1399,16 +1396,20 @@ async def _explain_run(
             ],
         },
     ]
-    parsed = await _safe_chat_json(
-        vlm,
-        messages,
-        IssuesSummary,
-        label="explain",
-        seed=seed,
-        max_retries=3,
-        max_tokens=300,
-        on_failure=_neutral_issues(),
-    )
+    fallback = _neutral_issues()
+    try:
+        parsed = await _safe_chat_json(
+            vlm,
+            messages,
+            IssuesSummary,
+            label="explain",
+            seed=seed,
+            max_retries=3,
+            max_tokens=300,
+            on_failure=fallback,
+        )
+    except APIError:
+        return fallback.issues
     return cast(IssuesSummary, parsed).issues
 
 

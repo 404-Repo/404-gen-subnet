@@ -105,40 +105,41 @@ class JudgePod:
         if shutdown.should_stop:
             raise asyncio.CancelledError
         if self._pod is None:
-            logger.info("Requesting judge Pod {} with one {}", self._name, self._settings.gpu_id)
-            pod = await asyncio.to_thread(
-                self._provider.create,
-                {
-                    "name": self._name,
-                    "templateId": self._settings.pod_template_id,
-                    "gpu": {"id": self._settings.gpu_id, "count": 1},
-                    "ports": ["8000/http"],
-                },
-            )
-            if pod.name != self._name:
-                raise ProviderUnavailable("RunPod did not confirm the requested judge Pod")
-            self._pod = pod
-            logger.info("Created judge Pod {} ({})", pod.id, pod.name)
+            self._pod = await self._create()
 
         client.base_url = f"https://{self._pod.id}-8000.proxy.runpod.net/v1"
+        await self._wait_for_model(client, shutdown)
+
+    async def _create(self) -> Pod:
+        logger.info("Requesting judge Pod {} with one {}", self._name, self._settings.gpu_id)
+        pod = await asyncio.to_thread(
+            self._provider.create,
+            {
+                "name": self._name,
+                "templateId": self._settings.pod_template_id,
+                "gpu": {"id": self._settings.gpu_id, "count": 1},
+                "ports": ["8000/http"],
+            },
+        )
+        if pod.name != self._name:
+            raise ProviderUnavailable("RunPod did not confirm the requested judge Pod")
+        logger.info("Created judge Pod {} ({})", pod.id, pod.name)
+        return pod
+
+    async def _wait_for_model(self, client: AsyncOpenAI, shutdown: GracefulShutdown) -> None:
         probe = client.with_options(timeout=10, max_retries=0)
         wrong_model = False
         try:
             async with asyncio.timeout(self._settings.pod_startup_timeout_seconds):
                 while not shutdown.should_stop:
+                    # A timeout during the next request cannot confirm an earlier mismatch.
                     wrong_model = False
-                    try:
-                        response = await probe.models.with_raw_response.list()
-                        models = _ModelList.model_validate_json(response.content)
-                    except (AuthenticationError, PermissionDeniedError):
-                        raise
-                    except (APIError, ValidationError) as error:
-                        logger.debug("Waiting for judge Pod {} ({})", self._pod.id, type(error).__name__)
-                    else:
-                        if any(model.id == MODEL for model in models.data):
-                            return
-                        wrong_model = bool(models.data)
-                        logger.warning("Judge Pod {} is not serving {}", self._pod.id, MODEL)
+                    models = await self._served_models(probe)
+                    if models is not None and MODEL in models:
+                        return
+                    if models is not None:
+                        wrong_model = bool(models)
+                        logger.warning("Judge Pod {} is not serving {}", self._name, MODEL)
                     await shutdown.wait(timeout=10)
         except TimeoutError:
             if wrong_model:
@@ -148,3 +149,14 @@ class JudgePod:
             await self.terminate()
             raise ProviderUnavailable(f"Judge Pod {self._name} timed out waiting for {MODEL}") from None
         raise asyncio.CancelledError
+
+    async def _served_models(self, probe: AsyncOpenAI) -> set[str] | None:
+        try:
+            response = await probe.models.with_raw_response.list()
+            models = _ModelList.model_validate_json(response.content)
+        except (AuthenticationError, PermissionDeniedError):
+            raise
+        except (APIError, ValidationError) as error:
+            logger.debug("Waiting for judge Pod {} ({})", self._name, type(error).__name__)
+            return None
+        return {model.id for model in models.data}
