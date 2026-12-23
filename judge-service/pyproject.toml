@@ -8,6 +8,7 @@ readme = "README.md"
 [tool.poetry.dependencies]
 python = ">=3.11,<=3.13"
 subnet-common = {path = "../shared", develop = true}
+404-witness-gateway = {path = "../witness-gateway", develop = true}
 pydantic-settings = "2.12.0"
 loguru = "0.7.3"
 openai = "2.9.0"
@@ -85,6 +86,7 @@ skips = ["B104"]
 exclude_dirs = ["./.*/**", "./tests/**"]
 
 [tool.mypy]
+plugins = ["pydantic.mypy"]
 cache_dir = ".reports/mypy_cache/"
 ignore_missing_imports = true
 disallow_incomplete_defs = true

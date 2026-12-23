@@ -1,10 +1,14 @@
+import json
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
+from openai import AsyncOpenAI
 from subnet_common.competition.generations import GenerationResult
 from subnet_common.competition.match_report import DuelWinner, MatchReport
 from subnet_common.graceful_shutdown import GracefulShutdown
 
+from judge_service.judges.multi_stage import _s4_ask_per_angle
 from judge_service.match_execution import run_match
 
 
@@ -17,13 +21,29 @@ def _winners(report: MatchReport) -> dict[str, DuelWinner]:
     return {d.name: d.winner for d in report.duels}
 
 
+async def test_truncated_completion_retries_with_a_new_seed() -> None:
+    seeds: list[int] = []
+
+    def vlm(request: httpx.Request) -> httpx.Response:
+        seeds.append(json.loads(request.content)["seed"])
+        if len(seeds) == 1:
+            return httpx.Response(200, json={"choices": [{"finish_reason": "length", "message": {"content": None}}]})
+        content = json.dumps({"verdict": "garbage", "reason": "distorted"})
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": content}}]})
+
+    async with AsyncOpenAI(api_key="test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(vlm))) as client:
+        verdict = await _s4_ask_per_angle(client, "https://cdn/front.png", "https://cdn/left.png", "left", 42)
+    assert verdict == "garbage"
+    assert len(seeds) == 2 and seeds[0] != seeds[1]
+
+
 async def _run(
     prompts: list[str],
     left_gens: dict[str, GenerationResult],
     right_gens: dict[str, GenerationResult],
 ) -> MatchReport:
     return await run_match(
-        openai=AsyncMock(),
+        get_openai=AsyncMock(),
         prompts=prompts,
         seed=42,
         left_gens=left_gens,
@@ -70,21 +90,7 @@ async def test_run_match_aggregates_scores_into_margin(mock_judge: AsyncMock) ->
 async def test_run_match_missing_preview_auto_resolves(
     mock_judge: AsyncMock, left_views: str | None, right_views: str | None, expected_winner: DuelWinner
 ) -> None:
-    """The judge handles preview-missing internally — verify it gets called and returns reasonable winners."""
-
-    # For the missing-preview prompt, simulate the judge's own preview-existence gate.
-    def _side_effect(*_args, **kwargs):
-        left = kwargs["left_gen"]
-        right = kwargs["right_gen"]
-        if not left.views and not right.views:
-            return DuelWinner.DRAW, {"reason": "no previews"}
-        if not left.views:
-            return DuelWinner.RIGHT, {"reason": "no preview from left"}
-        if not right.views:
-            return DuelWinner.LEFT, {"reason": "no preview from right"}
-        return DuelWinner.DRAW, {"stages": []}
-
-    mock_judge.side_effect = _side_effect
+    mock_judge.return_value = (DuelWinner.DRAW, {"stages": []})
 
     left_gens = {"chair": _gen(), "table": _gen(views=left_views)}
     right_gens = {"chair": _gen(), "table": _gen(views=right_views)}
@@ -92,6 +98,7 @@ async def test_run_match_missing_preview_auto_resolves(
     report = await _run(["chair.png", "table.png"], left_gens=left_gens, right_gens=right_gens)
 
     assert _winners(report) == {"chair": DuelWinner.DRAW, "table": expected_winner}
+    mock_judge.assert_awaited_once()
 
 
 @patch("judge_service.match_execution.evaluate_duel", new_callable=AsyncMock)
@@ -105,7 +112,7 @@ async def test_run_match_shutdown_skips_pending_duels(mock_judge: AsyncMock) -> 
     gens = {"chair": _gen(), "table": _gen()}
 
     report = await run_match(
-        openai=AsyncMock(),
+        get_openai=AsyncMock(),
         prompts=["chair.png", "table.png"],
         seed=42,
         left_gens=gens,

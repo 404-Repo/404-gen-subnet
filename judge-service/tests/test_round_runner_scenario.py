@@ -168,10 +168,12 @@ async def _run_round(
 ) -> tuple[_RecordingDiscord, list[tuple[str, str]], int]:
     git_batcher = GitBatcher(git=git, branch="main", base_sha=git.ref_sha)
     discord = _RecordingDiscord()
+    state = CompetitionState(current_round=1, stage=RoundStage.DUELS)
+    git.files["state.json"] = state.model_dump_json()
     runner = await RoundRunner.create(
         git_batcher=git_batcher,
-        state=CompetitionState(current_round=1, stage=RoundStage.DUELS),
-        openai=AsyncMock(),
+        state=state,
+        get_openai=AsyncMock(),
         settings=settings,
         discord=discord,
     )

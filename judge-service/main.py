@@ -1,17 +1,14 @@
 import asyncio
 import sys
-from datetime import datetime
+from datetime import UTC, datetime
 
 from loguru import logger
 from subnet_common.graceful_shutdown import GracefulShutdown
 from subnet_common.utils import calculate_wait_time, format_duration
 
 from judge_service.discord import DiscordNotifier, NullDiscordNotifier, WebhookDiscordNotifier
-from judge_service.judge_iteration import run_judge_iteration
+from judge_service.judge_iteration import CONFIGURATION_ERRORS, run_judge_iteration
 from judge_service.settings import Settings
-
-
-settings = Settings()  # type: ignore[call-arg]
 
 
 def setup_logging(log_level: str) -> None:
@@ -28,6 +25,7 @@ def setup_logging(log_level: str) -> None:
 
 
 async def main() -> None:
+    settings = Settings()
     setup_logging(log_level=settings.log_level)
 
     shutdown = GracefulShutdown()
@@ -45,9 +43,15 @@ async def main() -> None:
             next_stage_eta = await run_judge_iteration(settings=settings, shutdown=shutdown, discord=discord)
         except asyncio.CancelledError:
             break
+        except CONFIGURATION_ERRORS:
+            await shutdown.wait()
+            break
         except Exception as e:
             logger.exception(f"Judge cycle failed with {e}")
             await discord.notify_cycle_error(e)
+            if settings.runpod_api_key is not None:
+                # Retry failed provisioning or cleanup at the minimum polling interval.
+                next_stage_eta = datetime.now(UTC)
 
         wait_seconds = calculate_wait_time(
             eta=next_stage_eta,

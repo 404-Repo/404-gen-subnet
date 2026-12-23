@@ -53,4 +53,4 @@ async def test_duels_stage_creates_and_runs_round_runner(settings: Settings) -> 
     assert call_kwargs["state"].stage == RoundStage.DUELS
     assert call_kwargs["settings"] is settings
 
-    mock_runner.run.assert_called_once_with(shutdown)
+    mock_runner.run.assert_awaited_once_with(shutdown, on_idle=None)

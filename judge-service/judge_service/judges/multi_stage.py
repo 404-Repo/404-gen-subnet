@@ -51,9 +51,10 @@ from typing import Any, Literal, cast
 import httpx
 import numpy as np
 from loguru import logger
-from openai import AsyncOpenAI
-from pydantic import BaseModel, Field, ValidationError
-from subnet_common.competition.generations import GenerationResult
+from openai import APIError, APIResponseValidationError, AsyncOpenAI
+from openai.types.chat import ChatCompletionMessageParam
+from openai.types.shared_params import ResponseFormatJSONSchema
+from pydantic import AliasPath, BaseModel, Field, ValidationError
 from subnet_common.competition.match_report import DuelWinner
 
 
@@ -436,9 +437,14 @@ def _s2cl_build_verify_user_prompt(checklist: PromptChecklist) -> str:
 # safe_chat_json — JSON-schema chat with multi-tier recovery + retries (AsyncOpenAI)
 
 
+class _ChatCompletion(BaseModel):
+    content: str | None = Field(validation_alias=AliasPath("choices", 0, "message", "content"))
+    finish_reason: str | None = Field(default=None, validation_alias=AliasPath("choices", 0, "finish_reason"))
+
+
 async def _safe_chat_json(
     client: AsyncOpenAI,
-    messages: list[dict],
+    messages: list[ChatCompletionMessageParam],
     response_model: type[BaseModel],
     *,
     label: str,
@@ -449,7 +455,7 @@ async def _safe_chat_json(
     on_failure: BaseModel | None = None,
 ) -> BaseModel:
     last_err: Exception | None = None
-    response_format = {
+    response_format: ResponseFormatJSONSchema = {
         "type": "json_schema",
         "json_schema": {
             "name": f"{label}-response",
@@ -460,7 +466,7 @@ async def _safe_chat_json(
         temp = temperature if attempt == 0 else 0.1 + 0.05 * attempt
         attempt_seed = seed + attempt + 100
         try:
-            completion = await client.chat.completions.create(  # type: ignore[call-overload]
+            response = await client.chat.completions.with_raw_response.create(
                 model=MODEL,
                 messages=messages,
                 temperature=temp,
@@ -468,15 +474,23 @@ async def _safe_chat_json(
                 response_format=response_format,
                 seed=attempt_seed,
             )
-            text = completion.choices[0].message.content or ""
+            try:
+                completion = _ChatCompletion.model_validate_json(response.content)
+                if completion.content is None and completion.finish_reason != "length":
+                    raise ValueError("Missing completion text")
+            except ValueError:
+                raise APIResponseValidationError(
+                    response.http_response, body=None, message="vLLM returned an invalid chat completion"
+                ) from None
+            text = completion.content or ""
             parsed = _parse_or_repair(text, response_model)
             if parsed is not None:
                 if attempt > 0:
                     logger.info(f"{label}: JSON parsed on attempt {attempt + 1}/{max_retries}")
                 return parsed
             last_err = ValueError(f"Unparseable VLM response: {text[:200]!r}")
-        except (ValidationError, ValueError) as exc:
-            last_err = exc
+        except APIError:
+            raise
         except Exception as exc:
             last_err = exc
 
@@ -620,7 +634,7 @@ def _strip_issues(p: PenaltyResponse) -> dict:
 # Stage 1
 
 
-def _s1_messages(prompt_url: str, left_url: str, right_url: str, angle_desc: str) -> list[dict]:
+def _s1_messages(prompt_url: str, left_url: str, right_url: str, angle_desc: str) -> list[ChatCompletionMessageParam]:
     return [
         {"role": "system", "content": S1_S2BV_S2AC_SYSTEM_PROMPT},
         {
@@ -770,7 +784,7 @@ def _pick_best_view(embeds: dict[str, np.ndarray]) -> tuple[str, float] | None:
     return best_name[len("view_") :], float(np.dot(candidates[best_name], prompt_vec))
 
 
-def _s2bv_messages(prompt_url: str, left_url: str, right_url: str) -> list[dict]:
+def _s2bv_messages(prompt_url: str, left_url: str, right_url: str) -> list[ChatCompletionMessageParam]:
     return [
         {"role": "system", "content": S1_S2BV_S2AC_SYSTEM_PROMPT},
         {
@@ -847,7 +861,7 @@ async def _s2bv_run(
 # Stage 2B — artifact_compare
 
 
-def _s2ac_messages(prompt_url: str, left_url: str, right_url: str) -> list[dict]:
+def _s2ac_messages(prompt_url: str, left_url: str, right_url: str) -> list[ChatCompletionMessageParam]:
     return [
         {"role": "system", "content": S1_S2BV_S2AC_SYSTEM_PROMPT},
         {
@@ -912,7 +926,7 @@ async def _s2ac_run(
 
 
 async def _s2cl_decompose(vlm: AsyncOpenAI, prompt_url: str, seed: int) -> PromptChecklist:
-    messages: list[dict] = [
+    messages: list[ChatCompletionMessageParam] = [
         {"role": "system", "content": S2CL_DECOMPOSE_SYSTEM_PROMPT},
         {
             "role": "user",
@@ -943,7 +957,7 @@ async def _s2cl_verify(
     seed: int,
 ) -> VerificationResult:
     user_text = _s2cl_build_verify_user_prompt(checklist)
-    messages: list[dict] = [
+    messages: list[ChatCompletionMessageParam] = [
         {"role": "system", "content": S2CL_VERIFY_SYSTEM_PROMPT},
         {
             "role": "user",
@@ -992,6 +1006,8 @@ async def _s2cl_run(
 
     try:
         checklist = await _s2cl_decompose(vlm, prompt_url, seed)
+    except APIError:
+        raise
     except Exception as exc:
         logger.error(f"s2cl decompose failed: {exc!r}")
         return {"decompose_failed": True, "score_a": 0, "score_b": 0, "gap": 0, "choice": "draw"}
@@ -1001,6 +1017,8 @@ async def _s2cl_run(
             _s2cl_verify(vlm, prompt_url, grid_a, checklist, seed + 100),
             _s2cl_verify(vlm, prompt_url, grid_b, checklist, seed + 200),
         )
+    except APIError:
+        raise
     except Exception as exc:
         logger.error(f"s2cl verify failed: {exc!r}")
         return {
@@ -1157,7 +1175,7 @@ async def _s3_run(
 
     user_prompt = S1_PROMPT_MATCH_USER.format(angle_desc=S3_FRONT_DESC)
 
-    def _msg(left: str, right: str) -> list[dict]:
+    def _msg(left: str, right: str) -> list[ChatCompletionMessageParam]:
         return [
             {"role": "system", "content": S1_S2BV_S2AC_SYSTEM_PROMPT},
             {
@@ -1251,7 +1269,7 @@ async def _s4_ask_per_angle(
     before reaching the verdict. The schema constrains the model to emit a clean
     `{"verdict": ..., "reason": ...}` and nothing else.
     """
-    messages: list[dict] = [
+    messages: list[ChatCompletionMessageParam] = [
         {"role": "system", "content": S4_SYSTEM_PROMPT},
         {
             "role": "user",
@@ -1361,9 +1379,9 @@ async def _explain_run(
 ) -> str:
     """One VLM call returning a short text comparing the two models' visible issues.
 
-    Failure-tolerant: a parse failure returns "" so the duel itself is unaffected.
+    Request or parsing failures leave the explanation empty.
     """
-    messages: list[dict] = [
+    messages: list[ChatCompletionMessageParam] = [
         {"role": "system", "content": EXPLAIN_SYSTEM_PROMPT},
         {
             "role": "user",
@@ -1378,16 +1396,20 @@ async def _explain_run(
             ],
         },
     ]
-    parsed = await _safe_chat_json(
-        vlm,
-        messages,
-        IssuesSummary,
-        label="explain",
-        seed=seed,
-        max_retries=3,
-        max_tokens=300,
-        on_failure=_neutral_issues(),
-    )
+    fallback = _neutral_issues()
+    try:
+        parsed = await _safe_chat_json(
+            vlm,
+            messages,
+            IssuesSummary,
+            label="explain",
+            seed=seed,
+            max_retries=3,
+            max_tokens=300,
+            on_failure=fallback,
+        )
+    except APIError:
+        return fallback.issues
     return cast(IssuesSummary, parsed).issues
 
 
@@ -1482,16 +1504,14 @@ async def evaluate_duel(
     http: httpx.AsyncClient,
     sem: asyncio.Semaphore,
     prompt_url: str,
-    left_gen: GenerationResult,
-    right_gen: GenerationResult,
+    left_views: str,
+    right_views: str,
     seed: int,
     log_id: str = "",
 ) -> tuple[DuelWinner, dict]:
     """Run the full multi-stage pipeline. Returns (winner, detail).
 
-    `detail` carries per-stage scores (no `issues` text, no full responses) and is
-    intended to be persisted on `DuelReport.detail`. Missing-preview short-circuits
-    return early with a draw/win-by-default and a slim detail payload.
+    `detail` carries per-stage scores and is persisted on `DuelReport.detail`.
 
     `log_id` is a free-form context tag (typically `"<stem> / <left> vs <right>"`) used
     only for log lines. Per-stage entry/exit is logged at DEBUG with stage-local elapsed;
@@ -1506,19 +1526,6 @@ async def evaluate_duel(
     """
     detail: dict[str, Any] = {}
     duel_start = asyncio.get_running_loop().time()
-
-    # Preview-existence gate.
-    left_views = left_gen.views
-    right_views = right_gen.views
-    if not left_views and not right_views:
-        logger.debug(f"{log_id}: winner=DRAW (no previews on either side)")
-        return DuelWinner.DRAW, {**detail, "reason": "no previews on either side"}
-    if not left_views:
-        logger.debug(f"{log_id}: winner=RIGHT (no preview from left)")
-        return DuelWinner.RIGHT, {**detail, "reason": "no preview from left"}
-    if not right_views:
-        logger.debug(f"{log_id}: winner=LEFT (no preview from right)")
-        return DuelWinner.LEFT, {**detail, "reason": "no preview from right"}
 
     # Kick off the explain call up front — runs concurrent with the whole pipeline so
     # its latency is hidden under whatever stage decides. Awaited at every return path.

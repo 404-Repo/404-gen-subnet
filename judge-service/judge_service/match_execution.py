@@ -1,15 +1,18 @@
 import asyncio
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import httpx
 from loguru import logger
-from openai import AsyncOpenAI
+from openai import APIError, AsyncOpenAI
 from subnet_common.competition.generations import GenerationResult
 from subnet_common.competition.match_report import DuelReport, DuelWinner, MatchReport
 from subnet_common.graceful_shutdown import GracefulShutdown
 
 from judge_service.judges.multi_stage import evaluate_duel
 
+
+GetOpenAI = Callable[[], Awaitable[AsyncOpenAI]]
 
 WINNER_TO_SCORE: dict[DuelWinner, int] = {
     DuelWinner.RIGHT: 1,
@@ -20,7 +23,7 @@ WINNER_TO_SCORE: dict[DuelWinner, int] = {
 
 
 async def run_match(
-    openai: AsyncOpenAI,
+    get_openai: GetOpenAI,
     prompts: list[str],
     seed: int,
     left_gens: dict[str, GenerationResult],
@@ -47,7 +50,7 @@ async def run_match(
         for prompt in prompts:
             duels.append(
                 await _evaluate_prompt(
-                    openai=openai,
+                    get_openai=get_openai,
                     http=http,
                     sem=sem,
                     prompt=prompt,
@@ -81,7 +84,7 @@ def _preview_url(gen: GenerationResult) -> str | None:
 
 
 async def _evaluate_prompt(
-    openai: AsyncOpenAI,
+    get_openai: GetOpenAI,
     http: httpx.AsyncClient,
     sem: asyncio.Semaphore,
     prompt: str,
@@ -108,19 +111,34 @@ async def _evaluate_prompt(
 
     if shutdown.should_stop:
         return duel
+    if not left_gen.views or not right_gen.views:
+        if left_gen.views:
+            duel.winner = DuelWinner.LEFT
+            duel.detail = {"reason": "no preview from right"}
+        elif right_gen.views:
+            duel.winner = DuelWinner.RIGHT
+            duel.detail = {"reason": "no preview from left"}
+        else:
+            duel.winner = DuelWinner.DRAW
+            duel.detail = {"reason": "no previews on either side"}
+        return duel
+
+    openai = await get_openai()
     try:
         winner, detail = await evaluate_duel(
             vlm=openai,
             http=http,
             sem=sem,
             prompt_url=prompt,
-            left_gen=left_gen,
-            right_gen=right_gen,
+            left_views=left_gen.views,
+            right_views=right_gen.views,
             seed=seed,
             log_id=log_id or stem,
         )
         duel.winner = winner
         duel.detail = detail
+    except APIError:
+        raise
     except Exception as e:
         logger.exception(f"duel evaluation failed for {stem}: {e}")
     return duel
