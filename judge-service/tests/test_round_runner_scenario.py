@@ -6,6 +6,7 @@ in call order) and a list of deliveries (external inputs the validator and sourc
 auditor produce, one batch per idle tick). Everything else runs for real; assertions are
 on committed artifacts, requested work and the timeline announcements."""
 
+import asyncio
 import json
 from collections.abc import Callable
 from datetime import date
@@ -17,7 +18,7 @@ from subnet_common.competition.config import CompetitionConfig
 from subnet_common.competition.generations import GenerationResult, GenerationsAdapter
 from subnet_common.competition.leader import LeaderEntry, LeaderListAdapter
 from subnet_common.competition.match_matrix import get_match_matrix
-from subnet_common.competition.match_report import MatchReport
+from subnet_common.competition.match_report import DuelWinner, MatchReport
 from subnet_common.competition.source_audit import (
     AuditListAdapter,
     AuditResult,
@@ -34,6 +35,7 @@ from subnet_common.competition.validation import (
 from subnet_common.competition.validation_requests import get_validation_requests
 from subnet_common.git_batcher import GitBatcher
 from subnet_common.graceful_shutdown import GracefulShutdown
+from subnet_common.subscription import SubscriptionBusy
 from subnet_common.testing import MockGitHubClient
 
 from judge_service.discord import NullDiscordNotifier
@@ -171,7 +173,7 @@ async def _run_round(
     runner = await RoundRunner.create(
         git_batcher=git_batcher,
         state=CompetitionState(current_round=1, stage=RoundStage.DUELS),
-        openai=AsyncMock(),
+        judge=AsyncMock(),
         settings=settings,
         discord=discord,
     )
@@ -346,10 +348,21 @@ async def test_defender_change_reuses_candidate_validation(settings: Settings) -
     _assert_verdicts_are_read_only(git)
 
 
-async def test_exploratory_duels_fill_cache_while_validation_is_pending(
-    settings: Settings,
-) -> None:
+@pytest.mark.parametrize("reject_defender", [False, True])
+async def test_waits_until_a_match_is_needed_by_the_timeline(settings: Settings, reject_defender: bool) -> None:
     git = _world([HK_A, HK_B, HK_C])
+
+    def resolve_defender(g: MockGitHubClient) -> None:
+        # B and C both lost to A. They only need to meet if A is rejected.
+        assert f"rounds/1/{HK_C}/duels_{HK_B[:10]}.json" not in g.committed
+        if reject_defender:
+            _deliver_validation(g, {HK_A: "failed"})
+        else:
+            _deliver_passes(g, HK_A)
+
+    deliveries = [resolve_defender]
+    if reject_defender:
+        deliveries.append(lambda g: _deliver_passes(g, HK_B))
     discord, calls, waits = await _run_round(
         git,
         {
@@ -360,22 +373,21 @@ async def test_exploratory_duels_fill_cache_while_validation_is_pending(
             (HK_A, HK_C): [-1.0],
             (HK_B, HK_C): [0.0],
         },
-        [lambda g: _deliver_passes(g, HK_A)],
+        deliveries,
         settings,
     )
-    assert _winner(git) == HK_A
-    assert waits == 1
+    assert _winner(git) == (HK_B if reject_defender else HK_A)
+    assert waits == len(deliveries)
     assert calls == [
         (LEADER, HK_A),
         (LEADER, HK_B),
         (LEADER, HK_C),
         (HK_A, HK_B),
         (HK_A, HK_C),
-        (HK_B, HK_C),
-    ]
+    ] + ([(HK_B, HK_C)] if reject_defender else [])
     matrix = await get_match_matrix(git, 1, git.ref_sha)
-    assert matrix.get(HK_B, HK_C) == 0.0
-    assert _requested(discord) == [(HK_A, LEADER)]
+    assert matrix.get(HK_B, HK_C) == (0.0 if reject_defender else None)
+    assert _requested(discord) == [(HK_A, LEADER)] + ([(HK_B, LEADER)] if reject_defender else [])
 
 
 @pytest.mark.parametrize("leader_empty", [False, True])
@@ -455,3 +467,112 @@ async def test_empty_official_prompt_set_does_not_complete_a_baseline(settings: 
     assert calls == []
     assert "rounds/1/winner.json" not in git.committed
     assert discord.round_finalized == []
+
+
+async def _run_with_judge(git: MockGitHubClient, settings: Settings, judge: AsyncMock, stop: GracefulShutdown) -> None:
+    runner = await RoundRunner.create(
+        git_batcher=GitBatcher(git=git, branch="main", base_sha=git.ref_sha),
+        state=CompetitionState(current_round=1, stage=RoundStage.DUELS),
+        judge=judge,
+        settings=settings,
+        discord=NullDiscordNotifier(),
+    )
+    await runner.run(stop)
+
+
+async def test_astra_failure_leaves_match_unscored(settings: Settings) -> None:
+    git = _world([HK_A])
+    judge = AsyncMock(rate_limited=False)
+    judge.compare.side_effect = RuntimeError("Subscription unavailable")
+    with (
+        patch("judge_service.match_execution.load_sheets", return_value=(b"ab", b"ba")) as sheets,
+        pytest.raises(ExceptionGroup) as failure,
+    ):
+        await _run_with_judge(git, settings, judge, GracefulShutdown())
+
+    assert failure.value.subgroup(RuntimeError) is not None
+    assert sheets.await_args_list[0].args[1] == f"https://raw.githubusercontent.com/test/repo/{git.ref_sha}/p0.png"
+    assert git.committed == {}
+
+
+@pytest.mark.parametrize("interrupt", ["limit", "failure", "shutdown"])
+async def test_resume_only_unfinished_duels_after_restart(settings: Settings, interrupt: str) -> None:
+    git = _world([HK_A])
+    original_ref = git.ref_sha
+    usage = {"ab": {"input_tokens": 511, "output_tokens": 61}, "ba": {"input_tokens": 514, "output_tokens": 49}}
+    completed = (DuelWinner.LEFT, {"ab": "L", "ba": "R", "usage": usage})
+    shutdown = GracefulShutdown()
+    interrupted = asyncio.Event()
+
+    async def compare(ab: bytes, ba: bytes) -> tuple[DuelWinner, dict]:
+        if ab == b"p1":
+            interrupted.set()
+            return completed
+        await interrupted.wait()
+        if interrupt == "limit":
+            raise SubscriptionBusy("quota")
+        if interrupt == "shutdown":
+            shutdown.request_shutdown()
+            raise asyncio.CancelledError
+        raise RuntimeError("interrupted")
+
+    def sheets(http: object, prompt: str, left: str, right: str) -> tuple[bytes, bytes]:
+        return prompt.rsplit("/", 1)[1].removesuffix(".png").encode(), b"ba"
+
+    first = AsyncMock(rate_limited=False)
+    first.compare.side_effect = compare
+    with patch("judge_service.match_execution.load_sheets", side_effect=sheets) as load:
+        if interrupt == "shutdown":
+            await _run_with_judge(git, settings, first, shutdown)
+        else:
+            with pytest.raises(SubscriptionBusy if interrupt == "limit" else ExceptionGroup):
+                await _run_with_judge(git, settings, first, shutdown)
+        assert not git.committed
+
+        # A concurrent audit can move the branch without changing the official inputs.
+        git.ref_sha = "new-commit"
+        load.reset_mock()
+        resumed = AsyncMock()
+        resumed.compare.return_value = (DuelWinner.DRAW, {"ab": "D", "ba": "D"})
+        await _run_with_judge(git, settings, resumed, GracefulShutdown())
+        resumed.compare.assert_awaited_once_with(b"p0", b"ba")
+        assert load.await_count == 1
+
+    report = MatchReport.model_validate_json(git.committed[f"rounds/1/{HK_A}/duels_leader.json"])
+    assert [duel.name for duel in report.duels] == ["p0", "p1"]
+    assert all(f"/{original_ref}/" in duel.prompt for duel in report.duels)
+    assert report.duels[1].detail == completed[1]
+    assert report.score == -1 and report.margin == -0.5
+    assert (await get_match_matrix(git, 1, git.ref_sha)).get(LEADER, HK_A) == -0.5
+
+
+@pytest.mark.parametrize("changed_views", [False, True])
+async def test_retry_failed_match_commit_reuses_unchanged_duels(settings: Settings, changed_views: bool) -> None:
+    git = _world([HK_A])
+    judge = AsyncMock()
+    judge.compare.return_value = (DuelWinner.LEFT, {"ab": "L", "ba": "R"})
+    with patch("judge_service.match_execution.load_sheets", return_value=(b"ab", b"ba")) as load:
+        with (
+            patch.object(git, "commit_files", side_effect=RuntimeError("Git unavailable")),
+            pytest.raises(RuntimeError, match="not been committed"),
+        ):
+            await _run_with_judge(git, settings, judge, GracefulShutdown())
+        assert not git.committed
+        assert judge.compare.await_count == 2
+
+        if changed_views:
+            path = f"rounds/1/{HK_A}/generated.json"
+            generations = json.loads(git.files[path])
+            generations["p1"]["views"] = "https://cdn/replacement"
+            git.files[path] = json.dumps(generations)
+
+        load.reset_mock()
+        judge.compare.reset_mock()
+        judge.compare.return_value = (DuelWinner.DRAW, {"ab": "D", "ba": "D"})
+        await _run_with_judge(git, settings, judge, GracefulShutdown())
+        assert judge.compare.await_count == load.await_count == (1 if changed_views else 0)
+
+    report = MatchReport.model_validate_json(git.committed[f"rounds/1/{HK_A}/duels_leader.json"])
+    assert report.score == (-1 if changed_views else -2)
+    assert (await get_match_matrix(git, 1, git.ref_sha)).get(LEADER, HK_A) == report.margin
+    assert not list((settings.codex_home / "judge-checkpoints").glob("*.json"))

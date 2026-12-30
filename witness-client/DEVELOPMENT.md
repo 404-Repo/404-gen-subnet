@@ -20,7 +20,7 @@ The gateway selects the round at allocation/reconnect; model requests carry no
 round field. `ArtifactClient.load_context()` reads the approved source commit
 from the authenticated Pod for execution-host metadata. The runner submits the returned
 JavaScript or `None` through `submit(image, source)`; the Pod supplies the round
-and seed and makes the fixed final renders. Generation previews use
+and seed and renders fixed and prompt-fitted views. Generation previews use
 `render(source, options)` through the same Pod connection, with a 240-second
 request timeout and no retries or preview persistence. `get_submitted()` reads
 saved prompt identities and result metadata, including a submitted `None`. A later pass

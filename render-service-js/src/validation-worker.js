@@ -21,6 +21,7 @@
 import { parentPort } from 'node:worker_threads';
 import * as THREE from 'three';
 import { postValidate } from './post-validate.js';
+import { encodeDuelMesh } from './duel-mesh.js';
 import { createSafeThree } from './safeThree.js';
 import { boundValidationResult } from './validation-report.js';
 import { protectValidationRealm } from './validation-realm.js';
@@ -149,6 +150,14 @@ parentPort.on('message', async (msg) => {
     }
 
     const result = postValidate(THREE, root);
+    if (msg.collectMesh && result.passed) {
+      parentPort.postMessage({ type: 'collecting-mesh', requestId });
+      const mesh = encodeDuelMesh(root);
+      parentPort.postMessage({
+        type: 'result', requestId, result: { ...boundValidationResult(result), mesh },
+      }, [mesh.buffer]);
+      return;
+    }
     postResult({ type: 'result', requestId, result });
   } catch (err) {
     let detail;

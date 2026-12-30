@@ -7,11 +7,14 @@ import hashlib
 import json
 import subprocess
 import sys
+from io import BytesIO
 from pathlib import Path
 
 import httpx
+from PIL import Image
 from witness_pod import PROOF_PARAMETERS, VERIFY_SCRIPT, worker
 from witness_pod.renderer import render_service
+from witness_pod.results import _duel_reference, _duel_sheet
 
 
 def main() -> None:
@@ -80,6 +83,16 @@ def main() -> None:
                 else:
                     assert response.content.startswith(b"\x89PNG\r\n\x1a\n")
                 statuses[route] = response.status_code
+
+            duel = client.post(
+                "http://127.0.0.1:8002/render/duel",
+                headers={"X-Render-Purpose": "final"},
+                json={"source": model, "reference": _duel_reference(response.content)},
+            )
+            duel.raise_for_status()
+            with Image.open(BytesIO(_duel_sheet(duel.content))) as sheet:
+                assert sheet.format == "WEBP" and sheet.size == (1080, 720)
+            statuses["/render/duel"] = duel.status_code
         assert renderer.poll() is None
     print(
         json.dumps(

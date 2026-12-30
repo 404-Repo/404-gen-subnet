@@ -1,3 +1,7 @@
+FROM golang:1.27.3-bookworm@sha256:972b4110ba0f47539a975c31e52c64765e1ff19f2d74469ae4a595c6676e80a5 AS camera
+COPY native/fit-camera.cpp /fit-camera.cpp
+RUN g++ -std=c++17 -O3 /fit-camera.cpp -o /fit-camera
+
 FROM node:20-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -25,6 +29,7 @@ WORKDIR /app
 COPY package.json package-lock.json* ./
 RUN npm ci --omit=dev
 
+COPY --from=camera /fit-camera /app/native/fit-camera
 COPY src/ src/
 
 EXPOSE 80

@@ -14,11 +14,12 @@ Queued requests whose HTTP connection has closed are skipped before browser exec
 
 ## Local development
 
-Requires Node.js >= 20.
+Requires Node.js >= 20 and a C++17 compiler for the final-save camera fitter.
 
 ```bash
 cd render-service-js
 npm ci
+npm run build:camera
 PORT=8000 npm run dev
 npm test
 ```
@@ -41,7 +42,7 @@ The worker marks final-save requests with the internal `X-Render-Purpose: final`
 header. Its public preview proxy does not forward this header. Each deadline
 starts after acquiring a browser slot and covers browser/context setup, module
 execution, all requested views, PNG encoding and context cleanup. Queue waiting,
-the separate validation pass and final-result uploads/embeddings are outside it.
+validation, camera fitting and final-result uploads are outside it.
 Puppeteer's protocol timeout is 30 seconds above the larger browser deadline.
 
 ## Docker
@@ -59,7 +60,7 @@ docker run -p 8000:80 render-service-js
 
 ### Request body
 
-All render endpoints accept a JSON body with either:
+`/render` and `/render/grid` accept a JSON body with either:
 
 - `{"source": "export default function generate(THREE) { ... }"}` -- inline JS source
 - `{"url": "https://example.com/submission.js"}` -- URL to fetch JS source from
@@ -68,7 +69,7 @@ The source must export a default function that receives `THREE` and returns an `
 
 ### Query parameters
 
-All render endpoints accept the same query parameters for camera control:
+`/render` and `/render/grid` accept the same query parameters for camera control:
 
 | Parameter | Default | Description |
 |---|---|---|
@@ -109,6 +110,21 @@ curl -X POST 'http://localhost:8000/render' \
   "img_size": 518
 }
 ```
+
+### `POST /render/duel`
+
+The witness sends `X-Render-Purpose: final` and a JSON object with inline
+`source` and `reference`. The latter is base64 of 96×96 raw RGB bytes, in row
+order, after compositing the prompt on white and resizing with Lanczos.
+This route fixes the camera settings and neutral lighting. It ignores query
+options and accepts no source URL.
+
+After validation, the worker extracts the visible mesh and the native helper
+fits a camera to the reference. For scenes without triangle area, the helper
+uses an upright camera at 14° elevation. The response has `count` 6,
+`img_size` 360 and six base64 PNGs in `images`. The order is fitted, fixed
+front, side, underside, rear and overhead. The fixed front keeps the original
+orientation. The last four views follow the fitted orientation.
 
 ### `POST /render/grid`
 

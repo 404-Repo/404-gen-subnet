@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 import time
 from contextlib import asynccontextmanager
 from importlib.util import module_from_spec, spec_from_file_location
@@ -12,11 +13,11 @@ from loguru import logger
 from pod_gateway.runpod import CreateUnknown
 from pydantic import SecretStr, ValidationError
 from subnet_common.competition.state import CompetitionState, RoundStage
+from subnet_common.subscription import SubscriptionBusy, exclusive_lock, subscription
 
 from leader_generation_service.credentials import CredentialManager
 from leader_generation_service.generation_iteration import generation_iteration, maintain_credentials
 from leader_generation_service.settings import Settings
-from leader_generation_service.store import exclusive_lock
 
 
 @pytest.fixture
@@ -267,6 +268,51 @@ async def test_maintenance_renews_without_a_round_or_pod(scenario, settings, mon
     assert scenario.deps.runner.started == []
 
 
+async def test_busy_login_defers_maintenance_and_generation(scenario, settings, monkeypatch):
+    shutdown = scenario.controller.shutdown
+
+    def forbidden(_):
+        pytest.fail("Credentials accessed while the judge holds the login")
+
+    async def stop(timeout=None):
+        shutdown.request_shutdown()
+        return True
+
+    monkeypatch.setattr(shutdown, "wait", stop)
+    scenario.deps.credentials.load = forbidden
+    with subscription(settings.codex_home):
+        with pytest.raises(SubscriptionBusy):
+            await generation_iteration(scenario.controller, settings)
+        await maintain_credentials(scenario.deps, settings, shutdown)
+    assert not scenario.deps.runner.started
+
+
+async def test_cancellation_keeps_login_until_refresh_finishes(scenario, settings):
+    loop = asyncio.get_running_loop()
+    loading = asyncio.Event()
+    release = threading.Event()
+
+    def refresh(_):
+        loop.call_soon_threadsafe(loading.set)
+        assert release.wait(5)
+        return access(time.time() + 86400)
+
+    scenario.deps.credentials.load = refresh
+    operation = asyncio.create_task(generation_iteration(scenario.controller, settings))
+    try:
+        await asyncio.wait_for(loading.wait(), timeout=2)
+        operation.cancel()
+        await asyncio.sleep(0)
+        with pytest.raises(SubscriptionBusy), subscription(settings.codex_home):
+            pytest.fail("The login is still being refreshed")
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await operation
+    with subscription(settings.codex_home):
+        assert not scenario.deps.runner.started
+
+
 def test_subscription_ownership_lock_is_exclusive(tmp_path):
     with exclusive_lock(tmp_path / "login.lock"), pytest.raises(RuntimeError, match="Another service"):
         with exclusive_lock(tmp_path / "login.lock"):
@@ -343,6 +389,9 @@ async def test_main_cleans_up_at_startup_and_waits_after_failures(scenario, sett
         logger.remove(sink)
     assert waits_at_cycle_start == ([0] if unknown_create else [0, 1, 2])
     assert scenario.deps.runner.started == ([] if unknown_create else [1])
+    if not unknown_create:
+        with subscription(settings.codex_home):
+            assert len(scenario.deps.runner.terminated) == 1
     assert waits == [1800] * len(waits_at_cycle_start)
     assert scenario.deps.runner.startup_cleanups == 1
     failure_logs = (

@@ -274,8 +274,8 @@ result = await witness.submit(image, source)
 
 `image` contains the frozen prompt bytes. The SDK computes the image digest and
 reuses its authenticated assigned Pod connection. The Pod uses its configured
-round seed and admitted prompt set, then saves the final source, judging views
-and embeddings. No renderer identity, URL, prompt digest or seed is supplied to
+round seed and admitted prompt set, then saves the final source, `grid.png`
+and `view.webp`. No renderer identity, URL, prompt digest or seed is supplied to
 `submit()`. Images are bounded to 8 MiB and JavaScript to 1 MiB of UTF-8. The
 returned dictionary contains `js`, `views`, `size` and `failure_reason`.
 

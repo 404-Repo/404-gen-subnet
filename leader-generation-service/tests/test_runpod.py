@@ -10,8 +10,9 @@ import pytest
 from bittensor_wallet import Keypair, Wallet
 from conftest import access
 from loguru import logger
-from pod_gateway.runpod import CreateUnknown
+from pod_gateway.runpod import CreateRejected, CreateUnknown
 from subnet_common.competition.state import CompetitionState, RoundStage
+from subnet_common.subscription import SubscriptionBusy, subscription
 from subnet_common.witness.models import Pod
 
 from leader_generation_service import runpod
@@ -152,7 +153,7 @@ async def test_restart_after_a_lost_reply_uses_current_settings_and_saved_progre
     scenario.deps.runner = restarted
     controller = RoundRunner(scenario.deps, settings, scenario.controller.shutdown)
     provider.lose_reply = False
-    await restarted.cleanup()
+    await controller.startup_cleanup()
     await generation_iteration(controller, settings)
 
     assert provider.inventory_reads == [True, True]
@@ -162,6 +163,51 @@ async def test_restart_after_a_lost_reply_uses_current_settings_and_saved_progre
     config = json.loads(provider.bodies[-1]["env"]["LEADER_JOB_CONFIG"])
     assert config["witness_url"] == settings.witness_url
     assert provider.bodies[-1]["image"] == settings.generation_image
+
+
+async def test_login_stays_reserved_until_startup_cleanup_confirms_deletion(scenario, settings, runner, monkeypatch):
+    value, provider = runner
+    scenario.deps.runner = value
+    provider.lose_reply = True
+    with pytest.raises(CreateUnknown):
+        await generation_iteration(scenario.controller, settings)
+    with pytest.raises(SubscriptionBusy), subscription(settings.codex_home):
+        pytest.fail("Unconfirmed Pod creation released the login")
+
+    restarted = RoundRunner(scenario.deps, settings, scenario.controller.shutdown)
+    with monkeypatch.context() as patch:
+        patch.setattr(provider, "delete", lambda _: None)
+        with pytest.raises(RuntimeError, match="termination is not confirmed"):
+            await restarted.startup_cleanup()
+    with pytest.raises(SubscriptionBusy), subscription(settings.codex_home):
+        pytest.fail("Unconfirmed deletion released the login")
+
+    await restarted.startup_cleanup()
+    with subscription(settings.codex_home):
+        assert not provider.pods
+
+
+async def test_rejected_create_releases_login_and_retry_reads_refreshed_token(scenario, settings, runner, monkeypatch):
+    value, provider = runner
+    scenario.deps.runner = value
+
+    def reject(_):
+        raise CreateRejected("No capacity")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(provider, "create", reject)
+        with pytest.raises(CreateRejected):
+            await generation_iteration(scenario.controller, settings)
+    with subscription(settings.codex_home):
+        updated = access(4_000_000_000)
+        scenario.deps.credentials.load = lambda _: updated
+    await generation_iteration(scenario.controller, settings)
+    assert provider.bodies[0]["env"]["LEADER_JOB_ACCESS_TOKEN"] == updated.access_token
+    with pytest.raises(SubscriptionBusy), subscription(settings.codex_home):
+        pytest.fail("A running Pod released the login")
+    await scenario.controller.stop()
+    with subscription(settings.codex_home):
+        assert not provider.pods
 
 
 async def test_generation_pod_logs_follow_provider_events(scenario, runner, monkeypatch):
@@ -247,6 +293,8 @@ async def test_cancelled_iteration_waits_for_the_create_reply(
             await operation
         assert provider.creates == 1
         assert provider.pods.keys() == {"pod-1"}
+        with pytest.raises(SubscriptionBusy), subscription(settings.codex_home):
+            pytest.fail("Cancelled create released the login")
     finally:
         pending_create.release.set()
         await asyncio.wait_for(pending_create.finished.wait(), timeout=2)

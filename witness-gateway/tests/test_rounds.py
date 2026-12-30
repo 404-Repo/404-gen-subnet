@@ -415,7 +415,6 @@ def test_resolved_worker_spec_needs_no_manual_round_data_and_keeps_github_creden
         values.pop("WITNESS_ROUND_END")
         values["WITNESS_GITHUB_TOKEN"] = "fixture-read-only-token"
         values["WITNESS_COMPETITION_BRANCH"] = "persistent/witness"
-        values["DINOV3_REVISION"] = "fixture-model"
         settings = Settings.model_validate(values)
         competition = Competition()
         await competition.controller.refresh()
@@ -423,7 +422,7 @@ def test_resolved_worker_spec_needs_no_manual_round_data_and_keeps_github_creden
         spec = worker_spec(settings, inputs)
         frozen = RoundInputs.model_validate_json(spec.env["WITNESS_ROUND_INPUTS"])
         assert frozen == inputs
-        assert spec.env["DINOV3_REVISION"] == "fixture-model"
+        assert frozen.save_submissions
         assert "WITNESS_GITHUB_TOKEN" not in spec.env
         assert gateway_spec(settings).env["WITNESS_GITHUB_TOKEN"] == "fixture-read-only-token"
         competition.source.publish(publication(number=1, seed=99, prompt="lamp"))

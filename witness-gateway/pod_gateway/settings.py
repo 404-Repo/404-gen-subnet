@@ -50,8 +50,6 @@ class Settings(BaseSettings):
     max_queue: int = Field(default=1024, alias="GATEWAY_MAX_QUEUE", ge=1, le=4096)
 
     image: str = Field(..., alias="WITNESS_IMAGE")
-    embedding_revision: str | None = Field(default=None, alias="DINOV3_REVISION", min_length=1)
-    hf_token: SecretStr | None = Field(default=None, alias="HF_TOKEN")
     registry: str | None = Field(default=None, alias="WITNESS_REGISTRY")
     worker_cpu_id: str | None = Field(default=None, alias="WITNESS_CPU_ID")
     worker_cpu_ids: Annotated[tuple[str, ...] | None, NoDecode] = Field(

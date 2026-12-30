@@ -15,6 +15,7 @@ from subnet_common.competition.state import RoundStage, require_state
 from subnet_common.discord import DiscordWebhook
 from subnet_common.github import GitHubClient
 from subnet_common.graceful_shutdown import GracefulShutdown
+from subnet_common.subscription import SubscriptionBusy
 
 from .credentials import CredentialManager
 from .round_runner import RoundRunner, Runner
@@ -116,6 +117,8 @@ async def maintain_credentials(dependencies: Dependencies, settings: Settings, s
     while not shutdown.should_stop:
         try:
             await dependencies.credentials.current()
+        except SubscriptionBusy:
+            logger.debug("Subscription busy, deferring credential maintenance")
         except Exception as error:
             logger.error("Subscription maintenance failed ({})", type(error).__name__)
         await shutdown.wait(timeout=settings.credential_check_interval_seconds)

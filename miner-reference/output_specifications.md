@@ -84,11 +84,11 @@ Use those settings when assessing your asset; the local viewer is an inspection 
 See [Rendering](README.md#rendering) for the preview and judging views.
 
 Preview render requests have a **30-second** browser deadline. Final saving
-uses four render requests (two batches of four white views, four gray views and
-a four-view grid), each with a **150-second** browser deadline. A deadline starts
-after acquiring a browser slot and covers setup, module execution, all views,
-PNG encoding and cleanup. Queue waiting, validation, uploads and embeddings are
-separate; this is not a 150-second limit on the complete final save.
+uses two requests, one for the four-view grid and one for the six duel views.
+Each request has a **150-second** browser deadline. It starts after acquiring
+a browser slot and covers setup, module execution, all views, PNG encoding and
+cleanup. Queue waiting, validation, camera fitting and uploads are separate
+from the browser deadline.
 
 The worker's renderer HTTP requests also have a **210-second response-inactivity
 timeout**, including queue waiting and validation. Renderer congestion or stalls

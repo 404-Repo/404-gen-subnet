@@ -11,8 +11,8 @@ The collector freezes the on-chain `repo` (`owner/repo`) and full 40-character
 `commit` in `submissions.json`. Source-copy CI consumes those immutable entries
 separately; the collector does not execute miner code or install dependencies.
 
-The Pod saves JavaScript, 12 judging views, a grid and embeddings in the existing
-public R2 bucket (`404-gen`). It publishes one result index at
+The Pod saves JavaScript, `grid.png` and the six-view `view.webp` duel sheet
+in the public R2 bucket (`404-gen`). It publishes one result index at
 `<witness_storage_prefix>rounds/<full-round-name>/<hotkey>/submitted.json`, mapping prompt IDs to records
 with four fields: `js`, `views`, `failure_reason` and `size`. The prompt ID is the
 stem of its published prompt URL.

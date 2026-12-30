@@ -62,6 +62,13 @@ class ValidationPool {
           resolve(worker);
           return;
         }
+        if (msg.type === 'collecting-mesh') {
+          const entry = worker._pending.get(msg.requestId);
+          if (entry) {
+            entry.collectingMesh = true;
+            entry.timer.refresh();
+          }
+        }
         if (msg.type === 'result') {
           this._settle(worker, msg.requestId, { result: msg.result });
         }
@@ -103,10 +110,13 @@ class ValidationPool {
     if (!entry) return;
     worker._pending.delete(requestId);
     clearTimeout(entry.timer);
+    if (release) this._release(worker);
     if (error) {
       entry.reject(error);
+    } else if (entry.collectingMesh && !result.passed) {
+      // The scene already passed. An extraction error or timeout is a service failure.
+      entry.reject(new ValidationUnavailableError('could not extract validated mesh'));
     } else {
-      if (release) this._release(worker);
       entry.resolve(result);
     }
   }
@@ -151,7 +161,7 @@ class ValidationPool {
     }
   }
 
-  async validate(source) {
+  async validate(source, { collectMesh = false } = {}) {
     const worker = await this._acquire();
     const requestId = this._nextRequestId++;
 
@@ -168,7 +178,7 @@ class ValidationPool {
       worker._pending.set(requestId, { resolve, reject, timer });
 
       try {
-        worker.postMessage({ type: 'validate', source, requestId });
+        worker.postMessage({ type: 'validate', source, requestId, collectMesh });
       } catch {
         this._retireWorker(worker, {
           error: new ValidationUnavailableError('could not dispatch validation'),

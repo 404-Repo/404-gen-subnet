@@ -9,7 +9,6 @@ from collections.abc import AsyncIterator
 from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import httpx
 import openai
@@ -18,7 +17,7 @@ from bittensor_wallet import Keypair
 from renderer_client import RenderOptions, RenderRejected, RenderUnavailable
 from subnet_common.competition.generations import GenerationResult, GenerationsAdapter
 from subnet_common.witness.models import Pod, Scope
-from test_artifacts import PNG, SOURCE, client, enable
+from test_artifacts import GRID, PNG, SOURCE, client, enable
 from test_service import Harness
 from witness_client import AsyncWitnessClient, WitnessError
 from witness_client.async_tunnel import AsyncWebSocketTunnel
@@ -118,15 +117,8 @@ def test_submit_uses_round_seed_and_remains_compatible_with_existing_artifact_cl
                 assert result == {"js": None, "views": None, "failure_reason": "generation_failed", "size": 0}
             else:
                 assert fixture.state.get(str(result["js"])) == source.encode()
-                for name in (
-                    "white/front_left.png",
-                    "white/back.png",
-                    "gray/front_above.png",
-                    "grid.png",
-                    "embeddings.npz",
-                ):
-                    assert fixture.state.get(f"{result['views']}/{name}") is not None
-                assert fixture.state.get(f"{result['views']}/embeddings.npz") == b"fixture embeddings"
+                assert fixture.state.get(f"{result['views']}/grid.png") == GRID
+                assert fixture.state.get(f"{result['views']}/view.webp")
             assert rendered == ([] if source is None else [source])
             assert fixture.paid == 0 and fixture.provider.creates == 1
         assert owned.http.is_closed
@@ -204,7 +196,7 @@ def test_submit_conflicts_keep_the_existing_result(
 
 @pytest.mark.parametrize(
     "failure",
-    ["render", "embeddings", "closed", "prompt", "rejected", "unselected", "auth"],
+    ["render", "duel", "closed", "prompt", "rejected", "unselected", "auth"],
 )
 def test_submit_propagates_admission_and_judging_failures_without_retrying(
     tmp_path: Path,
@@ -214,13 +206,9 @@ def test_submit_propagates_admission_and_judging_failures_without_retrying(
     async def scenario() -> None:
         fixture = Harness(tmp_path, monkeypatch)
         async with fixture.running(), live_client(fixture) as witness:
-            rendered = await enable(fixture, fail_first_render=failure == "render")
+            rendered = await enable(fixture, fail_first_render=failure == "render", fail_first_duel=failure == "duel")
             image, source, expected = fixture.image, SOURCE, 503
-            if failure == "embeddings":
-                monkeypatch.setattr(
-                    "witness_pod.results.build_embeddings_npz", AsyncMock(side_effect=OSError("Unavailable"))
-                )
-            elif failure == "closed":
+            if failure == "closed":
                 fixture.services[-1].round_end = 0
                 expected = 403
             elif failure == "prompt":
@@ -239,7 +227,7 @@ def test_submit_propagates_admission_and_judging_failures_without_retrying(
             assert failed.value.status_code == expected
             if failure in ("closed", "prompt", "unselected", "auth"):
                 assert rendered == []
-            if failure in ("render", "embeddings"):
+            if failure in ("render", "duel"):
                 await enable(fixture)
                 assert (await submit(witness, image, source))["failure_reason"] is None
             assert fixture.paid == 0
@@ -282,7 +270,9 @@ def test_slow_final_saves_complete_while_another_save_is_waiting(
         prompts = [hashlib.sha256(image).hexdigest() for image in images]
         sources = [SOURCE, SOURCE + "\n// another"]
         async with fixture.running(), live_client(fixture) as witness:
-            rendered = await enable(fixture, prompt_ids={prompt: prompt for prompt in prompts})
+            rendered = await enable(
+                fixture, prompt_ids={prompt: prompt for prompt in prompts}, duel_wait=(started, release)
+            )
             store = fixture.services[-1].artifacts
             assert store is not None
             original_require = store.require
@@ -292,14 +282,7 @@ def test_slow_final_saves_complete_while_another_save_is_waiting(
                 if generation.prompt_sha256 == prompts[1]:
                     arrived.set()
 
-            async def embeddings(image: bytes, *args: object, **kwargs: object) -> bytes:
-                if image == images[0]:
-                    started.set()
-                    await release.wait()
-                return b"retained embeddings"
-
             monkeypatch.setattr(store, "require", require)
-            monkeypatch.setattr("witness_pod.results.build_embeddings_npz", embeddings)
             with ExitStack() as stack:
                 legacy = []
                 if kind == "artifact":
@@ -415,16 +398,10 @@ def test_cancelled_async_submission_can_retrieve_the_result_saved_by_the_pod(
         started, release = asyncio.Event(), asyncio.Event()
         async with fixture.running(), live_client(fixture) as witness:
             assert isinstance(witness, AsyncWitnessClient)
-            rendered = await enable(fixture)
+            rendered = await enable(fixture, duel_wait=(started, release))
             store = fixture.services[-1].artifacts
             assert store is not None
 
-            async def embeddings(*args: object, **kwargs: object) -> bytes:
-                started.set()
-                await release.wait()
-                return b"retained embeddings"
-
-            monkeypatch.setattr("witness_pod.results.build_embeddings_npz", embeddings)
             task = asyncio.create_task(witness.submit(fixture.image, SOURCE))
             try:
                 await asyncio.wait_for(started.wait(), 5)
@@ -438,7 +415,8 @@ def test_cancelled_async_submission_can_retrieve_the_result_saved_by_the_pod(
                 while await asyncio.to_thread(store.result, prompt) is None:
                     await asyncio.sleep(0.01)
             result = (await witness.get_submitted())[prompt]
-            assert fixture.state.get(f"{result['views']}/embeddings.npz") == b"retained embeddings"
+            assert fixture.state.get(f"{result['views']}/grid.png") == GRID
+            assert fixture.state.get(f"{result['views']}/view.webp")
             assert rendered == [SOURCE] and fixture.paid == 0
 
     asyncio.run(scenario())

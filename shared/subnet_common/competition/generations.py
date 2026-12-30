@@ -25,17 +25,15 @@ class GenerationResult(BaseModel):
     - Miner failure: `failure_reason` is set (from the miner's `_failed.json` manifest);
       `js` is None. Permanent — not retried.
 
-    `views` is a CDN folder prefix. The judge constructs view URLs by convention:
-    `{views}/white/{view_name}.png` for the 8 white-bg views and `{views}/gray/{view_name}.png`
-    for the 4 gray-bg views. View names live in `subnet_common.render.WHITE_VIEWS / GRAY_VIEWS`.
-    Atomic: either all 12 views were uploaded successfully, or `views` is None.
+    `views` is the CDN folder prefix for a completed save. Astra reads `view.webp`
+    and `grid.png`. Replay uses the full grid.
 
     An empty `GenerationResult()` is used as a "no data" sentinel by consumers and does
     not represent a persisted outcome.
     """
 
     js: str | None = Field(default=None, description="CDN URL to the Three.js module")
-    views: str | None = Field(default=None, description="CDN folder prefix containing white/ and gray/ rendered views")
+    views: str | None = Field(default=None, description="CDN folder prefix containing saved renders")
     failure_reason: str | None = Field(
         default=None,
         description="Why this prompt has no usable result; None means a successful result or no-data sentinel",

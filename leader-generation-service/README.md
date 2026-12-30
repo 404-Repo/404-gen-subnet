@@ -55,10 +55,8 @@ Settings load from the environment and the local `.env` file.
 | `WALLET_PATH` | Dedicated unencrypted sr25519 operator wallet directory |
 
 `CODEX` selects the executable, which must report `codex-cli 0.167.0`. Provision
-a file-backed subscription login in `LEADER_CODEX_HOME` before startup. The service must
-be that login's only active credential owner. A lock in the login directory
-prevents another service instance from refreshing it. The service also takes
-a process lock in `STATE_DIRECTORY`.
+a file-backed subscription login in `LEADER_CODEX_HOME` before startup. See
+[Shared subscription](#shared-subscription) when running the GPT judge.
 
 `WALLET_NAME=leader` and `WALLET_HOTKEY=default` select the operator hotkey.
 Set its public address as `leader_generation_hotkey` in the competition's
@@ -151,6 +149,31 @@ select compatible cached development bases. Offline builds disable build network
 and package-index access. Release builds use the pinned bases and require remote
 source verification. Renderer wheel builds retain their isolated setuptools backend.
 
+## Shared subscription
+
+Run both controllers as the same user on one host. Set `LEADER_CODEX_HOME`
+to the same durable directory for both and reserve that login for these two
+services. Copies of the credentials or separate filesystems cannot coordinate.
+When upgrading, let this controller complete startup cleanup of existing Pods
+before starting the [GPT judge](../judge-service/README.md#running).
+
+The controller keeps its process locks in `STATE_DIRECTORY/.lock` and
+`LEADER_CODEX_HOME/leader-service.lock`. Both services take `subscription.lock`
+in the login directory for credential access. Judging holds it through each
+GPT request. Generation reserves the login with `generation.active` under that
+lock before creating a Pod. The claim survives controller exits, unconfirmed
+creates and failed deletions. Only a confirmed failed start, confirmed deletion
+or successful startup cleanup releases it. Restart the generation controller
+to reconcile outstanding Pods. Keep the claim in place during recovery.
+
+A busy login defers new work to the service's next poll. The judge writes
+`subscription.retry` with a Unix reset time when the provider reports a limit.
+Both services check it before new inference or allocation. Login maintenance
+can still refresh credentials during a cooldown. Existing generation Pods
+use their configured worker and call limits through Witness. Size these for
+the account's allowance. The lock prevents overlapping service use and does
+not reserve a portion of the weekly budget for either service.
+
 ## Credentials and recovery
 
 Subscription maintenance runs independently of competition checks and CPU setup.
@@ -192,8 +215,8 @@ After an unconfirmed create, the controller waits one interval and exits so
 PM2 can restart it and run startup cleanup.
 
 The controller rechecks eligibility and the block deadline after loading
-credentials. In-flight RunPod operations finish during shutdown. The next
-startup cleans up any remaining generation pods.
+credentials. In-flight RunPod operations finish during shutdown. The controller terminates
+its known Pod before exiting. The next startup cleans up any remaining generation Pods.
 `CREDENTIAL_CHECK_INTERVAL_SECONDS=30` independently bounds credential checks.
 
 CPU startup and worker logs are available through RunPod's pod logs. Worker files

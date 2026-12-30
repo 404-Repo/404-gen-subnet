@@ -43,7 +43,7 @@ must be verified before finalization. A rejected leader causes a new timeline to
 be derived from the existing match cache. Its successors retain their single
 validation result even if their defender changes. The base leader remains the
 existing verified baseline. See [judge-service](../judge-service/README.md) for
-the tournament and unchanged multi-stage VLM judging algorithm.
+the tournament and the two-order Astra vote.
 
 The old audit matrix, regeneration reports, judge-produced generation-audit
 verdicts and audit-duel report options have been removed. They are not replay
