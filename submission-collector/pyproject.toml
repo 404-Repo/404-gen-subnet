@@ -11,6 +11,7 @@ subnet-common = {path = "../shared", develop = true}
 bittensor = "10.4.0"
 pydantic-settings = "2.14.0"
 httpx = "0.28.1"
+tenacity = "^9.1.2"
 pybase64 = "1.4.3"
 loguru = "0.7.3"
 

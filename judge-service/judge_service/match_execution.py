@@ -1,14 +1,16 @@
 import asyncio
-from pathlib import Path
 
 import httpx
 from loguru import logger
-from openai import AsyncOpenAI
 from subnet_common.competition.generations import GenerationResult
 from subnet_common.competition.match_report import DuelReport, DuelWinner, MatchReport
+from subnet_common.competition.prompts import prompt_ids
 from subnet_common.graceful_shutdown import GracefulShutdown
+from subnet_common.subscription import SubscriptionBusy
 
-from judge_service.judges.multi_stage import evaluate_duel
+from judge_service.checkpoint import MatchCheckpoint
+from judge_service.judges.astra import AstraJudge
+from judge_service.judges.sheets import load_sheets
 
 
 WINNER_TO_SCORE: dict[DuelWinner, int] = {
@@ -20,9 +22,9 @@ WINNER_TO_SCORE: dict[DuelWinner, int] = {
 
 
 async def run_match(
-    openai: AsyncOpenAI,
+    judge: AstraJudge,
+    checkpoint: MatchCheckpoint,
     prompts: list[str],
-    seed: int,
     left_gens: dict[str, GenerationResult],
     right_gens: dict[str, GenerationResult],
     left: str,
@@ -30,36 +32,66 @@ async def run_match(
     max_concurrent_vlm_calls: int,
     shutdown: GracefulShutdown,
 ) -> MatchReport:
-    """Run all prompt duels for a match between two miners using the multi-stage judge.
-
-    Duels run strictly one at a time so each duel's reference image and view PNGs stay
-    resident in vLLM's prefix cache for its whole pipeline, instead of being evicted by
-    sibling duels' prefixes. Within a duel the stages still fan out their VLM calls,
-    bounded by `max_concurrent_vlm_calls`.
-    """
-    sem = asyncio.Semaphore(max_concurrent_vlm_calls)
+    """Each worker judges one prompt at a time, with its two requests in sequence."""
     match_label = f"{left[:10]} vs {right[:10]}"
     match_start = asyncio.get_running_loop().time()
     logger.info(f"match {match_label}: starting {len(prompts)} duels (vlm_call_cap={max_concurrent_vlm_calls})")
 
     duels: list[DuelReport] = []
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=10)) as http:
-        for prompt in prompts:
-            duels.append(
-                await _evaluate_prompt(
-                    openai=openai,
-                    http=http,
-                    sem=sem,
-                    prompt=prompt,
-                    left_gen=left_gens.get(Path(prompt).stem, GenerationResult()),
-                    right_gen=right_gens.get(Path(prompt).stem, GenerationResult()),
-                    seed=seed,
-                    shutdown=shutdown,
-                    log_id=f"{Path(prompt).stem} / {match_label}",
-                )
-            )
-    duels = sorted(duels, key=lambda d: d.name)
+    pending = zip(prompt_ids(prompts), prompts, strict=True)
 
+    deferred: SubscriptionBusy | None = None
+
+    async def worker() -> None:
+        nonlocal deferred
+        for stem, prompt in pending:
+            if deferred is not None:
+                return
+            left_gen = left_gens.get(stem, GenerationResult())
+            right_gen = right_gens.get(stem, GenerationResult())
+            key = checkpoint.duel_key(prompt, left_gen, right_gen)
+            saved = checkpoint.get(key)
+            if saved is not None:
+                duels.append(saved)
+                continue
+            try:
+                duel = await _evaluate_prompt(
+                    judge=judge,
+                    http=http,
+                    stem=stem,
+                    prompt=prompt,
+                    left_gen=left_gen,
+                    right_gen=right_gen,
+                    shutdown=shutdown,
+                )
+                checkpoint.record(key, duel)
+            except SubscriptionBusy as error:
+                deferred = error
+                return
+            except Exception:
+                if deferred is None and not judge.rate_limited:
+                    raise
+                # During a cooldown, other workers may still deliver verdicts or a later reset.
+                logger.exception(f"{stem} / {match_label}: duel failed while draining requests")
+                deferred = SubscriptionBusy("Subscription limit reached while draining requests")
+                return
+            duels.append(duel)
+            logger.info(f"{stem} / {match_label}: winner={duel.winner.value}")
+
+    async with (
+        httpx.AsyncClient(timeout=httpx.Timeout(60, connect=10), follow_redirects=True, trust_env=False) as http,
+        asyncio.TaskGroup() as group,
+    ):
+        for _ in range(min(max_concurrent_vlm_calls, len(prompts))):
+            group.create_task(worker())
+
+    if deferred is not None:
+        raise deferred
+
+    if not shutdown.should_stop and len(duels) != len(prompts):
+        raise RuntimeError("Match interrupted before every duel completed")
+
+    duels.sort(key=lambda d: d.name)
     score = sum(WINNER_TO_SCORE[d.winner] for d in duels)
     margin = score / len(duels) if duels else 0
     elapsed = asyncio.get_running_loop().time() - match_start
@@ -73,54 +105,35 @@ async def run_match(
     )
 
 
-def _preview_url(gen: GenerationResult) -> str | None:
-    """Grid PNG for the duel report — 4 views at a glance is more useful than just front."""
-    if not gen.views:
-        return None
-    return f"{gen.views}/grid.png"
-
-
 async def _evaluate_prompt(
-    openai: AsyncOpenAI,
+    judge: AstraJudge,
     http: httpx.AsyncClient,
-    sem: asyncio.Semaphore,
+    stem: str,
     prompt: str,
     left_gen: GenerationResult,
     right_gen: GenerationResult,
-    seed: int,
     shutdown: GracefulShutdown,
-    log_id: str = "",
 ) -> DuelReport:
-    """Run one prompt duel. Skips with SKIPPED if shutdown fires before evaluation starts."""
-    stem = Path(prompt).stem
-    left_url = _preview_url(left_gen)
-    right_url = _preview_url(right_gen)
-
+    left, right = left_gen.views, right_gen.views
     duel = DuelReport(
         name=stem,
         prompt=prompt,
         left_js=left_gen.js,
-        left_png=left_url,
+        left_png=f"{left}/grid.png" if left else None,
         right_js=right_gen.js,
-        right_png=right_url,
-        winner=DuelWinner.SKIPPED,
+        right_png=f"{right}/grid.png" if right else None,
     )
 
     if shutdown.should_stop:
         return duel
-    try:
-        winner, detail = await evaluate_duel(
-            vlm=openai,
-            http=http,
-            sem=sem,
-            prompt_url=prompt,
-            left_gen=left_gen,
-            right_gen=right_gen,
-            seed=seed,
-            log_id=log_id or stem,
-        )
-        duel.winner = winner
-        duel.detail = detail
-    except Exception as e:
-        logger.exception(f"duel evaluation failed for {stem}: {e}")
+    if not left and not right:
+        duel.winner, duel.detail = DuelWinner.DRAW, {"reason": "no previews on either side"}
+    elif not left:
+        duel.winner, duel.detail = DuelWinner.RIGHT, {"reason": "no preview from left"}
+    elif not right:
+        duel.winner, duel.detail = DuelWinner.LEFT, {"reason": "no preview from right"}
+    else:
+        ab, ba = await load_sheets(http, prompt, left, right)
+        if not shutdown.should_stop:
+            duel.winner, duel.detail = await judge.compare(ab, ba)
     return duel

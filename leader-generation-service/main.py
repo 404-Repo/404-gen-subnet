@@ -6,6 +6,7 @@ from httpx import HTTPStatusError
 from loguru import logger
 from pod_gateway.runpod import CreateUnknown
 from subnet_common.graceful_shutdown import GracefulShutdown
+from subnet_common.subscription import SubscriptionBusy, exclusive_lock
 from subnet_common.utils import format_duration
 
 from leader_generation_service.generation_iteration import (
@@ -15,7 +16,6 @@ from leader_generation_service.generation_iteration import (
 )
 from leader_generation_service.round_runner import RoundRunner
 from leader_generation_service.settings import Settings
-from leader_generation_service.store import exclusive_lock
 
 
 def setup_logging(log_level: str) -> None:
@@ -53,7 +53,7 @@ async def main() -> None:
                     retry_in = format_duration(wait)
                     try:
                         if starting:
-                            await dependencies.runner.cleanup()
+                            await controller.startup_cleanup()
                             if shutdown.should_stop:
                                 break
                             starting = False
@@ -61,6 +61,8 @@ async def main() -> None:
                         await generation_iteration(controller, settings)
                     except asyncio.CancelledError:
                         break
+                    except SubscriptionBusy as error:
+                        logger.info("Generation deferred ({}). Retrying in {}.", error, retry_in)
                     except CreateUnknown:
                         logger.warning("Restarting in {} for cleanup after an unconfirmed pod create", retry_in)
                         await shutdown.wait(timeout=wait)
@@ -81,8 +83,11 @@ async def main() -> None:
                     await shutdown.wait(timeout=wait)
             finally:
                 shutdown.request_shutdown()
-                await maintenance
-                shutdown.remove_signal_handlers()
+                try:
+                    await maintenance
+                    await controller.stop()
+                finally:
+                    shutdown.remove_signal_handlers()
     logger.info("Leader generation service stopped gracefully")
 
 

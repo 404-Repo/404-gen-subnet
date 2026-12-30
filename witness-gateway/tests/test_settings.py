@@ -356,23 +356,6 @@ def test_string_launch_values_remain_literal(values: dict[str, object]) -> None:
     assert worker_spec(settings).env["WITNESS_IDLE_SECONDS"] == "01800"
 
 
-def test_final_saving_requires_and_forwards_embedding_settings(values: dict[str, object]) -> None:
-    from test_rounds import Competition
-
-    async def scenario() -> None:
-        competition = Competition()
-        await competition.controller.refresh()
-        inputs = competition.controller.require()
-        with pytest.raises(ValueError, match="DINOV3_REVISION"):
-            worker_spec(Settings.model_validate(values), inputs)
-        values.update(DINOV3_REVISION="fixture-revision", HF_TOKEN="fixture-token")
-        spec = worker_spec(Settings.model_validate(values), inputs)
-        assert spec.env["DINOV3_REVISION"] == "fixture-revision"
-        assert spec.env["HF_TOKEN"] == "fixture-token"
-
-    asyncio.run(scenario())
-
-
 def test_gateway_refresh_error_preserves_cached_allocation_admission(
     values: dict[str, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -508,7 +491,6 @@ def test_assigned_pod_uses_frozen_inputs_for_final_saving(
                          "source_url": "https://prompts.test/official-chair.png",
                          "image_key": "competition-inputs/v1/" + "d" * 64}],
         }),
-        "DINOV3_REVISION": "fixture",
     }.items():
         monkeypatch.setenv(name, value)
     runtime = SimpleNamespace(scope=Scope("competition", "test-0", str(values["WITNESS_GATEWAY_OWNER_HOTKEY"])),

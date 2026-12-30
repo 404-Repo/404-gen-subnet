@@ -67,7 +67,7 @@ The runner awaits `generate(image, seed, witness)` for each pending image. Insid
 `witness.responses.create(...)` and
 `witness.render(source, RenderOptions(lighting="neutral"))`. Outside generation,
 the harness submits `await witness.submit(image, source)`. The Pod stores final
-source, judging views and embeddings for collection. `None` is a submitted
+source, `grid.png` and `view.webp` for collection. `None` is a submitted
 failure outcome. The submission collector reads the saved results during
 collection. `--cdn` and `--witness-url` select the CDN and witness origins.
 
@@ -294,9 +294,9 @@ code-generation models.
 The runtime fixes the renderer build and default options. The supplied
 `await witness.render(source)` produces a four-view preview grid; use `RenderOptions`
 for explicit preview settings. The runtime records those options for replay.
-Final judging uses `render-service-js` 0.4.8 with eight white views, four gray views
-and a grid. The local browser viewer is for inspecting assets, not reproducing
-judging conditions.
+For judging, the renderer fits a camera to the prompt image. The judge also sees
+a fixed front view, four angles relative to the fit (side, underside, rear and
+overhead) and the upper-left tile of the saved grid. The local browser viewer is for inspecting assets.
 
 ## Python environment
 

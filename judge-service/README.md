@@ -7,14 +7,14 @@ The service runs two layers:
 - a **tournament loop** that turns many miners into a single round winner, and
 - a **duel judge** that decides a single head-to-head match (one miner vs another, on one prompt).
 
-This document focuses on the logic and reasoning behind each layer. For exact thresholds and prompt strings, the code in `judge_service/judges/multi_stage.py` is the source of truth.
+This document focuses on the logic and reasoning behind each layer. The original Astra high prompt and voting rule live in [astra.py](judge_service/judges/astra.py).
 
 ## Round flow (tournament layer)
 
 Each competitor provides one result bundle: miners use
 `rounds/{n}/{hotkey}/generated.json`, and the previous leader uses
-`rounds/{n}/leader/generated.json`. Both use the same result schema. The same
-Three.js modules, rendered views and embeddings are compared throughout the round.
+`rounds/{n}/leader/generated.json`. Both use the same result schema. The judge
+compares the saved renders against the prompt image throughout the round.
 How those outputs were produced is outside the judge's boundary.
 
 1. **Qualification.** Miners play the base leader. A margin of at least
@@ -24,18 +24,19 @@ How those outputs were produced is outside the judge's boundary.
    A margin of at least `win_margin` advances the challenger. Every local winner
    gets one validation request, including provisional leaders whose own checks
    are still pending.
-3. **Exploratory duels.** While external verdicts are pending, remaining pairwise
-   matches between non-rejected qualifiers fill the existing match cache.
-4. **Eligibility.** A failed validation **or** a failed source audit rejects a
+   When no match is needed, the judge waits for validation or a source audit.
+   If a rejection changes the defender, the judge plays only newly required
+   timeline matches and reuses completed results.
+3. **Eligibility.** A failed validation **or** a failed source audit rejects a
    candidate. Its successor is evaluated against the remaining chain using cached
    matches; changing defenders never requires another validation pass.
-5. **Finalization.** Every local winner in the surviving chain must have both a
+4. **Finalization.** Every local winner in the surviving chain must have both a
    passed validation and a passed source audit. Verification also requires a
    verified defender. Missing verdicts keep the round open. The base leader is the
    existing verified baseline; with no qualifiers it retains the round.
 
 A single candidate-validation pass does not limit the number of timeline rebuilds,
-miner matches, or stages inside a VLM duel.
+miner matches, or model requests per duel.
 
 ## Judging and validation boundary
 
@@ -90,89 +91,59 @@ declaration. The integrated round-manager uses this source identity and writes
 string for legacy weight setters. The required producers are listed in
 [shared/README.md](../shared/README.md#required-producers).
 
-## Duel judge (the multi-stage judge)
+## Duel judge
 
-A duel is "given a reference image and two 3D models, which one is a more faithful
-reproduction?" The output is `LEFT`, `RIGHT`, or `DRAW`. This pipeline is used for
-miner-vs-miner tournament matches. Validation verdicts come from the separate replay
-validator and do not run through the VLM pipeline.
+For every successful submission, the witness saves `{views}/view.webp` and
+`{views}/grid.png`. The fitted view is the large panel. Five other frames and
+the upper-left corner of the published grid supply the six smaller panels.
+Both files must be present. Start the new judge on a round whose miners and
+leader all use the updated final save. Earlier rounds lack fitted views.
 
-The judge uses a vision-language model (VLM), but a single VLM call is too noisy and too biased to trust on its own. So instead of one big question, the judge runs a pipeline of cheaper, narrower questions, each targeting a specific failure mode of 3D generation. Earlier stages can short-circuit the rest; later stages only run when the picture is still ambiguous.
+For each prompt with two usable previews, the service sends two independent
+single-row PNGs to `gpt-6.3-astra` with high reasoning and high image detail.
+The first puts the defender on the left and the challenger on the right.
+The second exchanges their complete view groups. The reference stays fixed
+in the center. Neither request includes miner identities, file URLs, previous
+responses or tools.
 
-### What the judge gets, per duel
+Each response is one line, `01 L`, `01 R` or `01 D`. The match report's
+`detail` records the model, reasoning effort and both screen votes (`ab`, `ba`).
+For each completed comparison, `detail.usage.ab` and `detail.usage.ba` contain
+the provider's `input_tokens` and `output_tokens`. Sum both orders across
+the duels for a match total. Automatic verdicts use no tokens. The report
+covers the completed match and excludes any abandoned attempts.
 
-- a reference image URL (the prompt),
-- two prerendered "view bundles", one per model. Each bundle contains:
-  - 8 white-background views: 4 front-ish (`front_left`, `front_right`, `front_below`, `front_above`) and 4 around-the-object (`right`, `back`, `left`, `top_down`),
-  - 4 gray-background front-ish views (`front` plus three near-front angles),
-  - one 2×2 grid image,
-  - a small `embeddings.npz` of DINOv3 image embeddings for each view plus the prompt.
+| First vote | Swapped vote | Winner | Net score |
+|---|---|---|---|
+| L | R | Defender | −1 |
+| R | L | Challenger | +1 |
+| All other valid combinations | | Draw | 0 |
 
-These are all produced upstream and live behind a CDN prefix; the judge fetches what it needs over HTTP.
+A missing preview gives the other miner the win. Two missing previews draw.
+These cases use no subscription requests. A match with two previews for each
+of 128 prompts uses 256 requests. Divide the net score by the number of prompts
+for the match margin. Advancement still uses the competition's `win_margin`.
 
-### Design principles
+When generation owns the login, the judge defers until its next poll. On a
+429, a streamed quota error or an exhausted primary or secondary window,
+the judge stops starting requests. In-flight requests finish under the same
+lock. Both controllers respect the latest reset time in `subscription.retry`.
+A limit without a usable reset time defers work for at least one poll interval.
 
-- **Cheap before expensive.** Front prompt-match runs first because the front is the most informative angle and most obvious wins show up there immediately.
-- **Order-bias mirroring.** Every comparison is run twice with sides swapped (`A,B` and `B,A`). VLMs systematically prefer one position; averaging the two cancels that out. When the two answers disagree, the angle is treated as noise.
-- **Commit only on a real gap.** Each stage requires a minimum score gap before it picks a winner. Small differences are treated as draws and pass through to the next stage.
-- **Fail safe, not loud.** A VLM call that fails JSON parsing falls back to a neutral score; missing embeddings skip the relevant sub-judge instead of aborting the duel.
-- **One stage runs no matter what.** Side guard (Stage 4) always runs at the end — see below.
+A failed download or invalid response stops the match and reports a cycle
+error. The judge saves each completed duel atomically in
+`$LEADER_CODEX_HOME/judge-checkpoints/<hash>.json`. Keep that directory
+across restarts. On retry the judge reuses completed verdicts and token counts
+in any completion order, skipping both image downloads and model calls.
+A duel interrupted between votes repeats both orders.
 
-### Stage 1 — Front prompt match
-
-**Why:** if one model is obviously a better likeness from the front, you don't need anything else.
-
-The judge takes 4 front-ish white-background views per side and asks the VLM, for each angle, to give both models a 0–10 penalty against the reference. Each angle is asked twice (sides swapped), so 4 angles × 2 = 8 VLM calls.
-
-All 4 angles are weighted equally, penalties are averaged, and the difference is compared to a draw threshold:
-
-- If the weighted average penalty is high on both sides and the gap is small, both models are bad — declare a draw and let later stages decide.
-- If the gap is below the draw threshold, draw.
-- If signed angle votes split roughly evenly between the two sides, draw — the front view alone can't decide this one.
-- Otherwise, declare a winner and stop.
-
-If Stage 1 picks a winner, the duel ends there. Otherwise we drop into Stage 2.
-
-### Stage 2 — Three specialist sub-judges
-
-**Why:** when the fronts look comparable, the deciding evidence is somewhere else — the best view, rendering quality across angles, or specific features. Three lightweight specialists look at three different signals in parallel.
-
-**2A. Best view (DINOv3 + VLM).** For each model, pick the single view that is most similar to the prompt according to DINOv3 embeddings — i.e. the model's "best foot forward". Then ask the VLM to compare those two best views (AB + BA = 2 calls). This rewards models that nail the prompt from at least one angle.
-
-**2B. Artifact compare.** Show the VLM both models' 2×2 grids next to the reference and ask it to grade rendering quality on four axes: bounding-box artifacts (stray walls/floors), color/material accuracy, surface quality (noise, seams), and geometric detail. AB + BA = 2 calls.
-
-**2C. Checklist verify.** First ask the VLM to break the reference image into 4–7 concrete checkable features (e.g. "4 legs", "round body", "red accent"). Then for each model, ask the VLM to verify each feature against its 2×2 grid as `yes` / `partial` / `no`. Score = sum of feature scores + bonus if the main object was named correctly. 1 + 2 = 3 calls.
-
-Each specialist either votes for a side or abstains (gap below its own minimum). Then we combine:
-
-- **Strong-voter override.** If best view or checklist comes back with an exceptionally large gap, that single specialist can decide on its own. The reasoning: a 7-point checklist gap or a large best-view penalty gap is hard to argue with — overriding it on a 2-of-3 vote rule would just reintroduce noise. If two strong specialists fire on opposite sides, override is suppressed.
-- **Otherwise, consensus.** If at least 2 of the 3 specialists agree, that side wins. Ties (1-1-abstain, 1-1-1, all-abstain) become a draw and fall through.
-
-### Stage 3 — Gray-background rescue (only fires when needed)
-
-**Why:** a known gaming pattern is to produce thin, near-white geometry that is invisible against the default white background. On white the model "looks fine"; on a neutral gray it shows up as transparent or hollow. But re-running on gray costs VLM calls, so we don't always do it.
-
-So Stage 3 is gated. The judge fetches the two gray-background `front` PNGs and computes pixel statistics on the foreground (ignoring the gray background). If the foreground is mostly pale **and** mostly low-saturation, the gate fires — that's the signature of a render that the white background was hiding. Otherwise, gray adds no information and the stage is skipped.
-
-When the gate fires, the judge does AB + BA gray-background comparisons of the front view and applies a wider draw threshold. A clear gap on gray can promote a Stage 2 draw into a winner; an ambiguous result leaves the draw in place.
-
-### Stage 4 — Side guard (always runs)
-
-**Why:** every previous stage looks mostly at the front. A model could realistically win every front-facing comparison while having no back, no top, or unrelated geometry where the sides should be. Without a final check on side angles, that model would walk away with the duel.
-
-For each model, the judge takes the four non-front angles (`right`, `back`, `left`, `top_down`) and asks the VLM, with a near-front reference view (`front_left`) shown alongside, a strict question per angle: "is this side view consistent with the reference, or is the model essentially missing / replaced / paper-thin / boxed in?" 4 angles × 2 sides = 8 VLM calls. The verdict for each angle is `OK` or `GARBAGE`.
-
-If at least K of the 4 angles come back `GARBAGE`, that side is flagged. Then we apply a step-down rule against the primary winner from earlier stages:
-
-- both sides flagged or both clean → keep the primary verdict,
-- only the winner is flagged → demote the winner (winner → draw, draw → other side wins),
-- only the loser is flagged → keep the primary verdict (it just got reinforced).
-
-The asymmetry is intentional: side garbage is strong negative evidence, but a clean back doesn't override a clear front-side loss.
-
-### What the judge persists
-
-For every duel, the judge writes a compact `detail` blob with the per-stage scores: which stage decided it, the penalty/score numbers, the checklist features, side-guard verdicts, and so on. The free-text "issues" the VLM produces are dropped on purpose — they're not used by the algorithm and would balloon the per-round artifacts. The numbers are enough to reconstruct any decision after the fact.
+Checkpoints are specific to the repository, branch, round, ordered miner pair,
+model, reasoning effort and judge prompt. The match retains its original Git
+revision for reference images. A changed prompt URL or generation record
+requires a new verdict for that duel. Only complete matches go to Git.
+The judge clears the checkpoint after the match matrix is committed.
+Switch judges at a round boundary because the matrix is keyed by miner pair
+within a round.
 
 ## State files
 
@@ -190,7 +161,44 @@ The service reads from and writes to the competition Git repository:
 | `rounds/{n}/{hotkey}/duels_*.json` | W | Detailed match reports |
 | `rounds/{n}/winner.json` | W | Winner hotkey and submitted source repository/commit |
 
+## Configuration
+
+Set these variables in the service environment or `judge-service/.env`.
+
+| Variable | Purpose |
+|---|---|
+| `GITHUB_REPO`, `GITHUB_TOKEN` | Competition repository and a token that can write round results |
+| `GITHUB_BRANCH` | Competition branch, default `main` |
+| `LEADER_CODEX_HOME` | Same durable file-backed Codex login directory as leader generation |
+| `MIN_CHECK_STATE_INTERVAL` | Seconds between polls while the login is busy, default 120 |
+| `CODEX` | Codex executable for refreshing the login, default `codex` |
+| `OPENAI_TIMEOUT` | Timeout in seconds for each subscription request, default 240 |
+| `MAX_CONCURRENT_VLM_CALLS` | Concurrent duels, each with one active request at a time, 1–8, default 8 |
+| `DISCORD_WEBHOOK_URL` | Optional notifications for the operator |
+
+Run the judge and [leader generation controller](../leader-generation-service/README.md#shared-subscription)
+as the same user on the same host. Set `LEADER_CODEX_HOME` to the same absolute
+directory for both. Use the same pinned Codex CLI. If provisioning a new login,
+sign in once before starting either controller.
+
+```bash
+CODEX_HOME="$LEADER_CODEX_HOME" codex -c 'cli_auth_credentials_store="file"' login
+```
+
+Start leader generation first and let it finish startup cleanup before
+starting the judge. A generation Pod reserves the login until its cleanup
+is confirmed, including across controller restarts. The judge shares one
+exclusive lock across its active requests and releases it after the last
+request finishes.
+
+The service uses the generation client's subscription login and refresh helper,
+request serializer and response decoder. Inference goes directly to the Codex
+Responses endpoint. It requires no API key, vLLM server, wallet or witness pod.
+
 ## Development
+
+Install the [local client prerequisites](../witness-client/DEVELOPMENT.md)
+and run these commands from `judge-service`.
 
 ```bash
 poetry install

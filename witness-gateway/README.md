@@ -79,8 +79,6 @@ rebuilding images.
 See the [worker README](../witness-server/worker/README.md#rendering-and-artifact-storage)
 for render caching, the per-round allowance and artifact storage.
 
-Set `DINOV3_REVISION` to the approved embedding-model commit and supply `HF_TOKEN`
-for the gated DINOv3 model. These settings are forwarded to witness Pods.
 The gateway passes the frozen seed, official prompt IDs and saving flag through
 `WITNESS_ROUND_INPUTS`. The immutable `WITNESS_IMAGE` digest identifies the Pod
 and its packaged renderer.

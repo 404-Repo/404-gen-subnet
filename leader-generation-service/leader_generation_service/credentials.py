@@ -1,10 +1,12 @@
 import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from loguru import logger
+from subnet_common.subscription import run_in_thread, subscription
 from witness_client.auth import _refresh_codex, access_token_expiry, subscription_credentials
 
 from .runtime import execute
@@ -61,12 +63,24 @@ class CredentialManager:
             raise
         return AccessCredentials(token, account)
 
+    async def _read(self, min_validity_seconds: int) -> AccessCredentials:
+        value = await run_in_thread(self.load, min_validity_seconds)
+        if value.expires_at < self.clock() + min_validity_seconds:
+            logger.error("Codex subscription refresh returned a token with insufficient validity")
+            raise RuntimeError("Subscription refresh did not provide sufficient validity")
+        return value
+
     async def current(self, *, min_validity_seconds: int = ACCESS_TOKEN_MARGIN_SECONDS) -> AccessCredentials:
         async with self._lock:
-            if self._current is None or self._current.expires_at < self.clock() + min_validity_seconds:
-                value = await asyncio.to_thread(self.load, min_validity_seconds)
-                if value.expires_at < self.clock() + min_validity_seconds:
-                    logger.error("Codex subscription refresh returned a token with insufficient validity")
-                    raise RuntimeError("Subscription refresh did not provide sufficient validity")
-                self._current = value
-            return self._current
+            with subscription(self.home, maintenance=True):
+                if self._current is None or self._current.expires_at < self.clock() + min_validity_seconds:
+                    self._current = await self._read(min_validity_seconds)
+                return self._current
+
+    @asynccontextmanager
+    async def for_generation(self, min_validity_seconds: int) -> AsyncIterator[AccessCredentials]:
+        async with self._lock:
+            with subscription(self.home):
+                # The judge may have refreshed the file since our last maintenance check.
+                self._current = await self._read(min_validity_seconds)
+                yield self._current

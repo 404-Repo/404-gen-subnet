@@ -23,6 +23,7 @@ def test_build_context_excludes_credentials_and_local_state(tmp_path: Path) -> N
         (WORKER / "Dockerfile.pods.dockerignore").read_bytes()
     )
     allowed = {
+        "render-service-js/native/fit-camera.cpp",
         "witness-client/LICENSE",
         "witness-client/THIRD_PARTY_NOTICES.md",
         "witness-client/native/main.go",

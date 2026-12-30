@@ -2,14 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
-import contextvars
 import decimal
 import time
-from collections.abc import Callable
 from decimal import Decimal
-from typing import TypeVar
 
 import httpx
 from bittensor_wallet import Wallet
@@ -17,40 +13,12 @@ from loguru import logger
 from miner_runtime.pod import POD_NAME_PREFIX, Config, pod_body
 from pod_gateway.runpod import CreateUnknown, PodProvider
 from subnet_common.graceful_shutdown import GracefulShutdown
+from subnet_common.subscription import run_in_thread
 from subnet_common.witness.models import Pod
 from subnet_common.witness.rounds import repository
 
 from .credentials import ACCESS_TOKEN_MARGIN_SECONDS, AccessCredentials
 from .settings import Settings
-
-
-T = TypeVar("T")
-
-
-async def _threaded(operation: Callable[[], T]) -> T:
-    """Finish provider work before propagating caller cancellation."""
-    context = contextvars.copy_context()
-
-    def invoke() -> T:
-        return context.run(operation)
-
-    future = asyncio.get_running_loop().run_in_executor(None, invoke)
-    cancelled = False
-    while True:
-        try:
-            result = await asyncio.shield(future)
-        except asyncio.CancelledError:
-            if future.cancelled():
-                raise
-            cancelled = True
-        except Exception:
-            if cancelled:
-                raise asyncio.CancelledError from None
-            raise
-        else:
-            if cancelled:
-                raise asyncio.CancelledError
-            return result
 
 
 class RunpodRunner:
@@ -78,7 +46,7 @@ class RunpodRunner:
             self._startup_pods.pop()
 
     async def cleanup(self) -> None:
-        await _threaded(self._cleanup)
+        await run_in_thread(self._cleanup)
 
     def _price(self, config: Config) -> Decimal:
         settings = self.settings
@@ -212,7 +180,7 @@ class RunpodRunner:
         *,
         min_validity_seconds: int = ACCESS_TOKEN_MARGIN_SECONDS,
     ) -> Pod | None:
-        return await _threaded(lambda: self._start(number, hotkey, credentials, min_validity_seconds))
+        return await run_in_thread(self._start, number, hotkey, credentials, min_validity_seconds)
 
     def _terminate(self, pod: Pod) -> None:
         logger.info("Deleting generation pod {} ({})", pod.id, pod.name)
@@ -223,4 +191,4 @@ class RunpodRunner:
         logger.info("Deleted generation pod {} ({})", pod.id, pod.name)
 
     async def terminate(self, pod: Pod) -> None:
-        await _threaded(lambda: self._terminate(pod))
+        await run_in_thread(self._terminate, pod)

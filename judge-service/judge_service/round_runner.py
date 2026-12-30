@@ -8,18 +8,16 @@ Run available matches while checks are pending. Finalize the round once
 every miner in the surviving chain of winners has passed both checks.
 """
 
-from pathlib import Path
+from urllib.parse import quote, urlsplit
 
 from loguru import logger
-from openai import AsyncOpenAI
 from subnet_common.competition.config import require_competition_config
 from subnet_common.competition.generations import get_generations
 from subnet_common.competition.leader import require_leader_state
 from subnet_common.competition.match_matrix import MatchMatrix, get_match_matrix, save_match_matrix
 from subnet_common.competition.match_report import save_match_report
-from subnet_common.competition.prompts import require_prompts
+from subnet_common.competition.prompts import prompt_ids, require_prompts
 from subnet_common.competition.round_result import RoundResult, save_round_result
-from subnet_common.competition.seed import require_seed_from_git
 from subnet_common.competition.source_audit import AuditResult, get_source_audits
 from subnet_common.competition.state import (
     CompetitionState,
@@ -38,11 +36,35 @@ from subnet_common.git_batcher import GitBatcher
 from subnet_common.github import GitHubClient
 from subnet_common.graceful_shutdown import GracefulShutdown
 
+from judge_service.checkpoint import MatchCheckpoint
 from judge_service.discord import DiscordNotifier
+from judge_service.judges.astra import AstraJudge
 from judge_service.match_execution import run_match
 from judge_service.models import MatchOutcome
 from judge_service.settings import Settings
 from judge_service.timeline import Timeline, candidate_rejection_reason, render_timeline
+
+
+def _reference_url(prompt: str, settings: Settings, revision: str) -> str:
+    """Resolve repository images at the same revision as the prompt list, as generation does."""
+    origin = f"https://raw.githubusercontent.com/{settings.github_repo}/{revision}/"
+    url = urlsplit(prompt)
+    if not url.scheme and not url.netloc:
+        if prompt.startswith("/") or any(part in (".", "..") for part in prompt.split("/")):
+            raise ValueError("Invalid repository prompt path")
+        return origin + quote(prompt, safe="/")
+    if url.scheme != "https" or not url.hostname or url.username or url.fragment:
+        raise ValueError("Prompt references must use HTTPS")
+    repo = f"/{settings.github_repo}/"
+    if url.path[: len(repo)].lower() == repo.lower():
+        path = url.path[len(repo) :]
+        for host, prefix in (
+            ("raw.githubusercontent.com", f"{settings.github_branch}/"),
+            ("github.com", f"blob/{settings.github_branch}/"),
+        ):
+            if url.hostname == host and path.startswith(prefix):
+                return origin + path.removeprefix(prefix)
+    return prompt
 
 
 class RoundRunner:
@@ -52,9 +74,8 @@ class RoundRunner:
         self,
         git_batcher: GitBatcher,
         state: CompetitionState,
-        openai: AsyncOpenAI,
+        judge: AstraJudge,
         submissions: dict[str, MinerSubmission],
-        seed: int,
         prompts: list[str],
         win_margin: float,
         match_matrix: MatchMatrix,
@@ -64,11 +85,12 @@ class RoundRunner:
     ) -> None:
         self._git_batcher = git_batcher
         self._state = state
-        self._openai = openai
+        self._judge = judge
         self._submissions = submissions
         self._hotkeys = list(submissions)
-        self._seed = seed
-        self._prompts = prompts
+        self._prompt_revision = git_batcher.base_sha
+        self._raw_prompts = prompts
+        self._prompts = [_reference_url(prompt, settings, self._prompt_revision) for prompt in prompts]
         self._win_margin = win_margin
 
         self._match_matrix = match_matrix
@@ -100,7 +122,7 @@ class RoundRunner:
         cls,
         git_batcher: GitBatcher,
         state: CompetitionState,
-        openai: AsyncOpenAI,
+        judge: AstraJudge,
         settings: Settings,
         discord: DiscordNotifier,
     ) -> "RoundRunner":
@@ -111,7 +133,6 @@ class RoundRunner:
         base_sha = git_batcher.base_sha
 
         competition_config = await require_competition_config(git=git, ref=base_sha)
-        seed = await require_seed_from_git(git=git, round_num=round_num, ref=base_sha)
         prompts = await require_prompts(git=git, round_num=round_num, ref=base_sha)
 
         submissions = await require_submissions(git=git, round_num=round_num, ref=base_sha)
@@ -126,9 +147,8 @@ class RoundRunner:
         return cls(
             git_batcher=git_batcher,
             state=state,
-            openai=openai,
+            judge=judge,
             submissions=submissions,
-            seed=seed,
             prompts=prompts,
             win_margin=competition_config.win_margin,
             match_matrix=match_matrix,
@@ -145,7 +165,7 @@ class RoundRunner:
             return
 
         baseline = await get_generations(self._git, self._round_num, "leader", ref=self._ref)
-        expected = {Path(prompt).stem for prompt in self._prompts}
+        expected = set(prompt_ids(self._prompts)) if self._prompts else set()
         if (
             not expected
             or set(baseline) != expected
@@ -178,11 +198,6 @@ class RoundRunner:
                 defender, challenger = state.next_match
                 logger.info(f"Timeline match. Running: {defender[:10]} vs {challenger[:10]}")
                 match = await self._ensure_match(defender, challenger, shutdown)
-                reload_needed = not match.from_cache
-                continue
-
-            if exploratory := state.find_exploratory_duel(self._match_matrix):
-                match = await self._run_exploratory_duel(*exploratory, shutdown=shutdown)
                 reload_needed = not match.from_cache
                 continue
 
@@ -253,19 +268,24 @@ class RoundRunner:
         if margin is not None:
             return MatchOutcome(left=left, right=right, margin=margin, from_cache=True)
 
-        match = await self._run_match_between(left=left, right=right, shutdown=shutdown)
+        checkpoint = MatchCheckpoint(self._settings, self._round_num, left, right, self._prompt_revision)
+        match = await self._run_match_between(left=left, right=right, checkpoint=checkpoint, shutdown=shutdown)
 
         if shutdown.should_stop:
             return match
 
         self._match_matrix.add(left, right, match.margin)
         await save_match_matrix(self._git_batcher, self._round_num, self._match_matrix)
+        if not await self._git_batcher.flush():
+            raise RuntimeError("Match results have not been committed")
+        checkpoint.clear()
         return match
 
     async def _run_match_between(
         self,
         left: str,
         right: str,
+        checkpoint: MatchCheckpoint,
         shutdown: GracefulShutdown,
     ) -> MatchOutcome:
         """Run a match between two miners."""
@@ -305,10 +325,13 @@ class RoundRunner:
             logger.warning(f"No usable generations for right miner {right[:10]}")
             return MatchOutcome(left=left, right=right, margin=-1.0)
 
+        prompts = self._prompts
+        if checkpoint.revision != self._prompt_revision:
+            prompts = [_reference_url(prompt, self._settings, checkpoint.revision) for prompt in self._raw_prompts]
         report = await run_match(
-            openai=self._openai,
-            prompts=self._prompts,
-            seed=self._seed,
+            judge=self._judge,
+            prompts=prompts,
+            checkpoint=checkpoint,
             left_gens=left_gens,
             right_gens=right_gens,
             left=left,
@@ -318,21 +341,14 @@ class RoundRunner:
         )
 
         if shutdown.should_stop:
-            logger.info(f"Match {left[:10]} vs {right[:10]} interrupted by shutdown, discarding partial result")
+            logger.info(f"Match {left[:10]} vs {right[:10]} interrupted by shutdown, retaining completed duels")
             return MatchOutcome(left=left, right=right, margin=0.0)
 
-        await self._discord.notify_if_judge_error(report)
         await save_match_report(self._git_batcher, self._round_num, report)
 
         logger.info(f"Match {left[:10]} vs {right[:10]}: margin={report.margin:+.2%}")
 
         return MatchOutcome(left=left, right=right, margin=report.margin)
-
-    async def _run_exploratory_duel(self, left: str, right: str, shutdown: GracefulShutdown) -> MatchOutcome:
-        """Run a duel between two miners. Returns MatchOutcome."""
-        logger.info(f"Exploratory duel. Running: {left[:10]} vs {right[:10]}")
-        match = await self._ensure_match(left, right, shutdown=shutdown)
-        return match
 
     async def _finalize(self, winner: str, reason: str | None = None) -> None:
         result = await self._resolve_winner(winner)

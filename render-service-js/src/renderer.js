@@ -33,6 +33,7 @@ function buildParams(options) {
   return {
     thetas,
     phis,
+    cameras: options.cameras,
     imgSize: options.imgSize || DEFAULT_IMG_SIZE,
     camRadius: options.camRadius || DEFAULT_CAM_RADIUS,
     camFovDeg: options.camFovDeg || DEFAULT_CAM_FOV_DEG,

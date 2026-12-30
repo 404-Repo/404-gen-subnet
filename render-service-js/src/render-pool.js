@@ -431,12 +431,20 @@ async function renderInPage(source, params, mode, safeThreeConfig, safeThreeBund
     }
 
     const images = [];
-    for (let i = 0; i < params.thetas.length; i++) {
-      const pos = sphericalToCartesian(params.thetas[i], params.phis[i], params.camRadius);
-      camera.position.copy(pos);
+    const count = params.cameras?.length ?? params.thetas.length;
+    for (let i = 0; i < count; i++) {
+      if (params.cameras) {
+        const view = params.cameras[i];
+        camera.position.fromArray(view.z).multiplyScalar(view.radius);
+        camera.up.fromArray(view.up);
+        camera.fov = view.fov;
+        camera.updateProjectionMatrix();
+      } else {
+        camera.position.copy(sphericalToCartesian(params.thetas[i], params.phis[i], params.camRadius));
+      }
       camera.lookAt(0, 0, 0);
       if (followLight) {
-        followLight.position.copy(pos).add(new THREE.Vector3(1, 1, 0));
+        followLight.position.copy(camera.position).add(new THREE.Vector3(1, 1, 0));
         followLight.lookAt(0, 0, 0);
       }
 

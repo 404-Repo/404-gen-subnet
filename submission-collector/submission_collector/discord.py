@@ -101,7 +101,7 @@ class DiscordNotifier:
         # JS, R2 reject, etc.) — i.e., they delivered nothing usable this round.
         no_submission = sum(1 for gens in results.values() if not any(g.js is not None for g in gens.values()))
 
-        # Stems where the miner delivered JS but our render/embedding pipeline failed to
+        # Stems where the miner delivered JS but our rendering pipeline failed to
         # produce views. This is *our* problem to act on — every other number is
         # informational about miner behavior.
         render_failures = sum(

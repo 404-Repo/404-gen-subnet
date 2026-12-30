@@ -3458,34 +3458,12 @@ develop = true
 aioboto3 = "^15.5.0"
 httpx = "0.28.1"
 loguru = "0.7.3"
-numpy = "^2.2.1"
-pillow = "^11.1.0"
 pydantic = "2.12.5"
-tenacity = "^9.1.2"
 types-aiobotocore-s3 = "^3.1.1"
-
-[package.extras]
-embeddings = ["torch (>=2.10.0,<3.0.0)", "torchvision (>=0.25.0,<0.26.0)", "transformers (>=5.0.0,<6.0.0)"]
 
 [package.source]
 type = "directory"
 url = "../shared"
-
-[[package]]
-name = "tenacity"
-version = "9.2.1"
-description = "Retry code until it succeeds"
-optional = false
-python-versions = ">=3.10"
-groups = ["main"]
-files = [
-    {file = "tenacity-9.2.1-py3-none-any.whl", hash = "sha256:9e56f17539296baab7beabb08b92f6ee3d7be92d8be72d763360677c2ad6580e"},
-    {file = "tenacity-9.2.1.tar.gz", hash = "sha256:a606b5c808d0cded4a359d5b9932d867ff2a6a6b64d37350260fd01bbdf83839"},
-]
-
-[package.extras]
-doc = ["reno", "sphinx"]
-test = ["pytest", "tornado (>=6.0)"]
 
 [[package]]
 name = "tlslite-ng"
@@ -4909,4 +4887,4 @@ cffi = ["cffi (>=1.17,<2.0) ; platform_python_implementation != \"PyPy\" and pyt
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11,<3.14"
-content-hash = "8e44eda61a47ec993abe323c68071b42f9d87dabc9912919a27f56a694d41343"
+content-hash = "d04ab3d2d8afcf234ee64e74ad25e21e3f5080995da97ba3401a2beb6d1e33f6"

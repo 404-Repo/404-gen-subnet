@@ -30,6 +30,7 @@ Thumbs.db
 
 # Node
 node_modules/
+/render-service-js/native/fit-camera
 
 # Distribution
 dist/

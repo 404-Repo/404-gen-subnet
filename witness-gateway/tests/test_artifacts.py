@@ -10,18 +10,18 @@ import shutil
 import threading
 from contextlib import ExitStack
 from functools import partial
+from io import BytesIO
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
+from PIL import Image
 from renderer_client import ArtifactClient, ArtifactUnavailable, RenderRejected, RenderUnavailable
 from subnet_common.competition.generations import GenerationResult, GenerationsAdapter, read_completed_prompts
-from subnet_common.render import GRAY_BG, GRAY_VIEWS, WHITE_BG, WHITE_VIEWS
 from subnet_common.witness.auth import AuthRejected
 from subnet_common.witness.models import Scope
 from subnet_common.witness.state import Snapshot
@@ -37,15 +37,30 @@ IMAGE = "sha256:" + "a" * 64
 COMMIT = "c" * 40
 
 
+def _png(image: Image.Image) -> bytes:
+    output = BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
+GRID = _png(Image.new("RGB", (1041, 1041), "gray"))
+DUEL_COLORS = ("red", "green", "blue", "yellow", "black", "white")
+DUEL_FRAMES = [
+    base64.b64encode(_png(Image.new("RGB", (360, 360), color))).decode() for color in DUEL_COLORS
+]
+
+
 async def enable(
     fixture: Harness, *, fail_first_render: bool = False,
     failure_status: int = 503,
     render_delay: float = 0,
+    duel_wait: tuple[asyncio.Event, asyncio.Event] | None = None,
+    fail_first_duel: bool = False,
     prompt_ids: dict[str, str] | None = None,
 ) -> list[str]:
     rendered: list[str] = []
     async def backend(request: web.Request) -> web.Response:
-        nonlocal fail_first_render
+        nonlocal fail_first_render, fail_first_duel
         await asyncio.sleep(render_delay)
         if fail_first_render:
             fail_first_render = False
@@ -56,15 +71,22 @@ async def enable(
         source = (await request.json())["source"]
         if source == "invalid":
             return web.json_response({"error": "validation_failed", "failures": []}, status=422)
-        if request.path == "/render":
-            count = len(request.query["thetas"].split(","))
-            return web.json_response({"images": [base64.b64encode(PNG).decode()] * count})
+        if request.path == "/render/duel":
+            if duel_wait is not None:
+                started, release = duel_wait
+                started.set()
+                await release.wait()
+            if fail_first_duel:
+                fail_first_duel = False
+                return web.json_response({"error": "renderer_unavailable"}, status=503)
+            return web.json_response({"count": 6, "images": DUEL_FRAMES})
         rendered.append(source)
-        return web.Response(body=PNG, content_type="image/png")
+        grid = GRID if request.headers.get("X-Render-Purpose") == "final" else PNG
+        return web.Response(body=grid, content_type="image/png")
 
     app = web.Application()
+    app.router.add_post("/render/duel", backend)
     app.router.add_post("/render/grid", backend)
-    app.router.add_post("/render", backend)
     origin = await fixture.listen(app, None)
     runtime, service = fixture.runtimes[-1], fixture.services[-1]
     service.renderer_url = origin + "/render/grid"
@@ -76,10 +98,9 @@ async def enable(
         prompt_ids=({hashlib.sha256(fixture.image).hexdigest(): hashlib.sha256(fixture.image).hexdigest()}
                     if prompt_ids is None else prompt_ids),
     )
-    service.result_saver = ResultSaver(service.artifacts, origin, "fixture-revision", None)
-    fixture.monkeypatch.setattr(
-        "witness_pod.results.build_embeddings_npz", AsyncMock(return_value=b"fixture embeddings")
-    )
+    service.result_saver = ResultSaver(service.artifacts, origin)
+    # These transport fixtures use short text identifiers in place of prompt PNGs.
+    fixture.monkeypatch.setattr("witness_pod.results._duel_reference", lambda _: "fixture")
     return rendered
 
 
@@ -144,33 +165,49 @@ def test_worker_recovers_after_renderer_response_stalls(
     asyncio.run(scenario())
 
 
-def test_result_saver_saves_every_view_when_larger_render_jobs_time_out(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("render_error", [None, 422, 504, "missing", "size", "grid_size", "grid_truncated"])
+def test_result_saver_publishes_the_grid_and_fitted_duel_sheet(
+    monkeypatch: pytest.MonkeyPatch, render_error: int | str | None,
+) -> None:
     state = MemoryState()
-    prompt = hashlib.sha256(PNG).hexdigest()
+    reference = Image.new("RGBA", (2, 1), (255, 0, 0, 0))
+    reference.putpixel((1, 0), (0, 0, 255, 255))
+    image = _png(reference)
+    prompt = hashlib.sha256(image).hexdigest()
     store = ArtifactRepository(
         state, Scope("test", "test-0", "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"),
         index=state, seed=42, prompt_ids={prompt: prompt},
     )
-    expected = {
-        f"{background}/{view.name}.png": PNG + f"neutral:{color}:{view.theta}:{view.phi}".encode()
-        for background, color, views in (("white", WHITE_BG, WHITE_VIEWS), ("gray", GRAY_BG, GRAY_VIEWS))
-        for view in views
-    } | {"grid.png": PNG + b"neutral", "embeddings.npz": b"fixture embeddings"}
+    renders: list[str] = []
 
     def backend(request: httpx.Request) -> httpx.Response:
+        renders.append(request.url.path)
+        assert request.method == "POST"
         assert request.headers["X-Render-Purpose"] == "final"
         assert request.extensions["timeout"]["read"] == RENDER_REQUEST_TIMEOUT_SECONDS
-        query = request.url.params
-        lighting = query.get("lighting", "studio")
+        body = json.loads(request.content)
+        assert body["source"] == SOURCE
         if request.url.path == "/render/grid":
-            return httpx.Response(200, content=PNG + lighting.encode())
-        angles = list(zip(query["thetas"].split(","), query["phis"].split(","), strict=True))
-        if len(angles) > 4:
-            return httpx.Response(500, json={"error": "render timed out after 30000ms"})
-        images = [PNG + f"{lighting}:{query['bg_color']}:{theta}:{phi}".encode() for theta, phi in angles]
-        if len(images) == 1:
-            return httpx.Response(200, content=images[0])
-        return httpx.Response(200, json={"images": [base64.b64encode(image).decode() for image in images]})
+            assert request.url.params["lighting"] == "neutral"
+            if render_error == "grid_size":
+                return httpx.Response(200, content=PNG)
+            if render_error == "grid_truncated":
+                return httpx.Response(200, content=GRID[:100])
+            return httpx.Response(200, content=GRID)
+        assert request.url.path == "/render/duel"
+        pixels = base64.b64decode(body["reference"], validate=True)
+        target = Image.frombytes("RGB", (96, 96), pixels)
+        assert target.getpixel((0, 48)) == (255, 255, 255)
+        assert target.getpixel((95, 23)) == target.getpixel((95, 72)) == (255, 255, 255)
+        assert target.getpixel((95, 24)) == target.getpixel((95, 71)) == (0, 0, 255)
+        if isinstance(render_error, int):
+            return httpx.Response(render_error, json={"error": "validation_failed", "failures": []})
+        frames = DUEL_FRAMES.copy()
+        if render_error == "missing":
+            frames.pop()
+        if render_error == "size":
+            frames[0] = base64.b64encode(PNG).decode()
+        return httpx.Response(200, json={"count": 6, "images": frames})
 
     original_client = httpx.AsyncClient
 
@@ -179,19 +216,37 @@ def test_result_saver_saves_every_view_when_larger_render_jobs_time_out(monkeypa
             timeout=timeout, trust_env=trust_env, headers=headers, transport=httpx.MockTransport(backend),
         )
 
-    async def embeddings(
-        image: bytes, white: dict[str, bytes], log_id: str, *, revision: str, hf_token: str | None,
-    ) -> bytes:
-        assert white == {view.name: expected[f"white/{view.name}.png"] for view in WHITE_VIEWS}
-        return expected["embeddings.npz"]
-
     monkeypatch.setattr("witness_pod.results.httpx.AsyncClient", render_client)
-    monkeypatch.setattr("witness_pod.results.build_embeddings_npz", embeddings)
-    result = asyncio.run(ResultSaver(store, "http://renderer", "fixture-revision", None).save(prompt, SOURCE, PNG))
+    saver = ResultSaver(store, "http://renderer")
+    if render_error == 422:
+        with pytest.raises(RenderRejected):
+            asyncio.run(saver.save(prompt, SOURCE, image))
+        saved = store.result(prompt)
+        assert saved and saved.failure_reason == "render_rejected" and saved.views is None
+        return
+    if render_error is not None:
+        with pytest.raises(AuthRejected if render_error == 504 else RuntimeError) as failure:
+            asyncio.run(saver.save(prompt, SOURCE, image))
+        if isinstance(failure.value, AuthRejected):
+            assert failure.value.status == 504
+        assert store.result(prompt) is None
+        return
+
+    result = asyncio.run(saver.save(prompt, SOURCE, image))
     assert result.failure_reason is None and result.views == store.prefix(prompt)
+    sheet = Image.new("RGB", (1080, 720))
+    for index, color in enumerate(DUEL_COLORS):
+        x, y = index % 3 * 360, index // 3 * 360
+        sheet.paste(color, (x, y, x + 360, y + 360))
+    output = BytesIO()
+    sheet.save(output, format="WEBP", quality=95, method=3)
+    assert renders == ["/render/grid", "/render/duel"]
+    assert {key: state.get(key) for key in state.keys(f"{result.views}/")} == {
+        f"{result.views}/grid.png": GRID,
+        f"{result.views}/view.webp": output.getvalue(),
+    }
     assert store.result(prompt) == result
     assert state.get(str(result.js)) == SOURCE.encode()
-    assert {name: state.get(f"{result.views}/{name}") for name in expected} == expected
 
 
 def test_final_checkpoint_resumes_after_round_change(
@@ -346,7 +401,7 @@ def test_reference_miner_completes_authenticated_flow(
                     if entrypoint == "main":
                         assert output == json.loads(checkpoint.read_bytes())["output"].encode()
                     assert saved["failure_reason"] is None
-                    assert fixture.state.get(str(saved["views"]) + "/embeddings.npz") == b"fixture embeddings"
+                    assert fixture.state.get(str(saved["views"]) + "/view.webp")
                     await run()
                     assert fixture.paid == 7 and len(rendered) == 6
 
@@ -471,7 +526,7 @@ def test_saved_final_output_cannot_be_changed(
 
 
 @pytest.mark.parametrize(
-    "suffix", [".js", "/white/front_left.png", "/embeddings.npz", ".json"]
+    "suffix", [".js", "/grid.png", "/view.webp", ".json"]
 )
 def test_failed_final_save_is_retryable_and_not_reported_as_complete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
@@ -514,32 +569,8 @@ def test_failed_final_save_is_retryable_and_not_reported_as_complete(
                     monkeypatch.setattr(fixture.state, "save", original_save)
                     result = await asyncio.to_thread(renderer.save_final, SOURCE)
                     assert fixture.state.get(str(result["js"])) == SOURCE.encode()
-                    assert fixture.state.get(f"{result['views']}/embeddings.npz") == b"fixture embeddings"
-
-    asyncio.run(scenario())
-
-
-def test_embedding_failure_is_reported_and_the_miner_can_retry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-
-    async def scenario() -> None:
-        fixture = Harness(tmp_path, monkeypatch)
-        async with fixture.running():
-            async with fixture.client() as witness:
-                await witness._gateway.ensure_pod()
-                await enable(fixture)
-                embeddings = AsyncMock(side_effect=OSError("Embedding calculation failed"))
-                monkeypatch.setattr("witness_pod.results.build_embeddings_npz", embeddings)
-                with client(fixture, fixture.renderer_transport(witness)) as renderer:
-                    with pytest.raises(ArtifactUnavailable) as error:
-                        await asyncio.to_thread(renderer.save_final, SOURCE)
-                    assert error.value.status == 503
-                    embeddings.side_effect = None
-                    embeddings.return_value = b"recovered embeddings"
-                    result = await asyncio.to_thread(renderer.save_final, SOURCE)
-                    assert result["failure_reason"] is None
-                    assert fixture.state.get(f"{result['views']}/embeddings.npz") == b"recovered embeddings"
+                    assert fixture.state.get(f"{result['views']}/grid.png") == GRID
+                    assert fixture.state.get(f"{result['views']}/view.webp")
 
     asyncio.run(scenario())
 
@@ -623,11 +654,6 @@ def test_final_saves_complete_without_generating_again(
         if case == "queue_full":
             monkeypatch.setattr("witness_pod.direct.SAVE_QUEUE_CAPACITY", 1)
 
-        async def embeddings(*args: object, **kwargs: object) -> bytes:
-            started.set()
-            await release.wait()
-            return b"fixture embeddings"
-
         def generate(source: str) -> str:
             generated.append(source)
             return source
@@ -635,7 +661,7 @@ def test_final_saves_complete_without_generating_again(
         async with fixture.running():
             async with fixture.client() as witness:
                 await witness._gateway.ensure_pod()
-                rendered = await enable(fixture)
+                rendered = await enable(fixture, duel_wait=(started, release))
                 store = fixture.services[-1].artifacts
                 assert store is not None
                 images = [fixture.image, b"second prompt", b"third prompt"]
@@ -651,7 +677,6 @@ def test_final_saves_complete_without_generating_again(
                         arrived[generation.prompt_sha256].set()
 
                 monkeypatch.setattr(store, "require", require)
-                monkeypatch.setattr("witness_pod.results.build_embeddings_npz", embeddings)
                 inner = fixture.renderer_transport(witness)
 
                 def deliver(request: httpx.Request) -> httpx.Response:
@@ -778,18 +803,12 @@ def test_save_queue_limits_and_failures_release_the_next_job(
         prompt = hashlib.sha256(other_image).hexdigest()
         monkeypatch.setattr("witness_pod.direct.SAVE_QUEUE_CAPACITY", 1, raising=False)
 
-        async def embeddings(image: bytes, *args: object, **kwargs: object) -> bytes:
-            if image == fixture.image:
-                started.set()
-                await release.wait()
-                if failure == "first_save":
-                    raise OSError("Embedding calculation failed")
-            return b"fixture embeddings"
-
         async with fixture.running():
             async with fixture.client() as witness:
                 await witness._gateway.ensure_pod()
-                rendered = await enable(fixture)
+                rendered = await enable(
+                    fixture, duel_wait=(started, release), fail_first_duel=failure == "first_save"
+                )
                 service, runtime = fixture.services[-1], fixture.runtimes[-1]
                 store = service.artifacts
                 assert store is not None
@@ -802,7 +821,6 @@ def test_save_queue_limits_and_failures_release_the_next_job(
                         arrived.set()
 
                 monkeypatch.setattr(store, "require", require)
-                monkeypatch.setattr("witness_pod.results.build_embeddings_npz", embeddings)
                 with (
                     client(fixture, fixture.renderer_transport(witness)) as first,
                     client(

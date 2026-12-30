@@ -36,12 +36,6 @@ def worker_spec(settings: Settings, inputs: RoundInputs | None = None) -> PodSpe
             "WITNESS_MAX_CAPTURES": settings.pod_environment.get("WITNESS_MAX_CAPTURES", "32"),
         }
     )
-    if inputs is not None and inputs.save_submissions:
-        if not settings.embedding_revision:
-            raise ValueError("Final saving requires DINOV3_REVISION")
-        environment["DINOV3_REVISION"] = settings.embedding_revision
-        if settings.hf_token is not None:
-            environment["HF_TOKEN"] = settings.hf_token.get_secret_value()
     cpu_id, *fallback_cpu_ids = settings.worker_cpu_choices
     return PodSpec(
         settings.image,
@@ -101,8 +95,6 @@ def gateway_spec(settings: Settings) -> PodSpec:
         "WITNESS_TEST_HOTKEY",
         "WITNESS_REGISTRY",
         "RUNPOD_MIN_REQUEST_INTERVAL",
-        "DINOV3_REVISION",
-        "HF_TOKEN",
     ):
         if name in settings.pod_environment:
             # RunPod reserves RUNPOD_* names in Pod environments.

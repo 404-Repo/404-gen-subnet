@@ -36,14 +36,6 @@ class Timeline(BaseModel):
                 return (e.defender, e.hotkey)
         return None
 
-    def find_exploratory_duel(self, match_matrix: MatchMatrix) -> tuple[str, str] | None:
-        candidates = [e.hotkey for e in self.entries if e.status != "rejected"]
-        for i, left in enumerate(candidates):
-            for right in candidates[i + 1 :]:
-                if not match_matrix.has(left, right):
-                    return left, right
-        return None
-
     @cached_property
     def winner(self) -> str:
         return self.leaders[-1].hotkey if self.leaders else "leader"

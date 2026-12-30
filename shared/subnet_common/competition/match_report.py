@@ -25,11 +25,7 @@ class DuelReport(BaseModel):
     right_png: str | None = None
     winner: DuelWinner = DuelWinner.SKIPPED
     detail: dict | None = None
-    """Per-stage trace from the multi-stage judge: scores per VLM call + DINOv3 similarities.
-
-    Free-form by design — each stage adds its own keys (s1/s2_bv/s2_ac/s2_cl/s3/s4).
-    Only numeric/structural fields are kept; VLM `issues` text is dropped to bound size.
-    """
+    """Judge-specific evidence, including Astra's two screen votes or a missing-preview reason."""
 
 
 class MatchReport(BaseModel):

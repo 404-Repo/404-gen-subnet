@@ -1,3 +1,7 @@
+FROM golang:1.27.3-bookworm@sha256:972b4110ba0f47539a975c31e52c64765e1ff19f2d74469ae4a595c6676e80a5 AS camera
+COPY native/fit-camera.cpp /fit-camera.cpp
+RUN g++ -std=c++17 -O3 /fit-camera.cpp -o /fit-camera
+
 # The immutable upstream image includes Chrome for Testing and its system libraries.
 # Release this profile for linux/amd64 and use the resulting image digest in both
 # generation and validation. It leaves the existing deployment Dockerfile untouched.
@@ -10,6 +14,7 @@ ENV PORT=8000
 
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
+COPY --from=camera /fit-camera /app/native/fit-camera
 COPY src/ src/
 
 USER pptruser

@@ -9,6 +9,7 @@
  * Endpoints:
  *     POST /render         → list of individual view images (PNG)
  *     POST /render/grid    → single composite grid image (PNG)
+ *     POST /render/duel    → six fitted and fixed views for final saving
  *     GET  /health         → {"status": "ok"}
  *     GET  /ping           → 200 if ready, 204 if initializing
  */
@@ -20,6 +21,7 @@ import { startStaticServer } from './static-server.js';
 import { ensureBrowser } from './browser.js';
 import { renderViews, renderGrid } from './renderer.js';
 import { RenderTimeoutError } from './render-pool.js';
+import { fitDuelCameras } from './duel-camera.js';
 import { renderTimeoutMs } from './render-limits.js';
 import { staticValidate } from './validator/index.js';
 import { validationPool, ValidationUnavailableError } from './validation-pool.js';
@@ -30,15 +32,7 @@ const PORT = parseInt(process.env.PORT || '80', 10);
 // Every lighting mode the renderer implements. Anything else is a client bug.
 const LIGHTING_MODES = new Set(['follow', 'studio', 'neutral']);
 
-/**
- * A request the service refuses deterministically.
- *
- * Reported as 422, matching how validation failures are already surfaced —
- * NOT 400. `subnet_common.render._is_retryable` treats 400 as a transient
- * serverless-proxy artifact and retries it, on the documented assumption that
- * this service never legitimately emits one. A 400 here would turn a client
- * asking for an unsupported lighting mode into a retry storm that still fails.
- */
+// Use the same 422 status for invalid render options and rejected scenes.
 class InvalidRequestError extends Error {}
 
 let ready = false;
@@ -97,8 +91,7 @@ async function readBody(req) {
   return Buffer.concat(chunks).toString('utf-8');
 }
 
-async function getSource(body) {
-  const json = JSON.parse(body);
+async function getSource(json) {
   if (json.source) return json.source;
   if (json.url) {
     const resp = await fetch(json.url, { signal: AbortSignal.timeout(30_000) });
@@ -129,9 +122,19 @@ function sendValidationError(res, error, result) {
   sendJson(res, 422, boundValidationError(error, result));
 }
 
-async function handleRender(req, res) {
+async function handleRender(req, res, duel = false) {
   const t0 = performance.now();
-  const body = await readBody(req);
+  const body = JSON.parse(await readBody(req));
+  let reference;
+  if (duel) {
+    if (req.headers['x-render-purpose'] !== 'final' || typeof body.source !== 'string' || !body.source) {
+      throw new InvalidRequestError('Duel renders require a final submission');
+    }
+    reference = Buffer.from(typeof body.reference === 'string' ? body.reference : '', 'base64');
+    if (reference.length !== 96 * 96 * 3 || reference.toString('base64') !== body.reference) {
+      throw new InvalidRequestError('Expected a base64-encoded 96x96 RGB reference');
+    }
+  }
   const source = await getSource(body);
 
   const tStatic = performance.now();
@@ -144,7 +147,7 @@ async function handleRender(req, res) {
   }
 
   const tExec = performance.now();
-  const execResult = await validationPool.validate(staticResult.transformed);
+  const execResult = await validationPool.validate(staticResult.transformed, { collectMesh: duel });
   const execMs = (performance.now() - tExec).toFixed(1);
   if (!execResult.passed) {
     console.log(`[render] post-validation failed (${execMs}ms)`);
@@ -152,7 +155,14 @@ async function handleRender(req, res) {
     return;
   }
 
-  const options = parseQuery(req.url, req.headers['x-render-purpose'] === 'final');
+  const options = duel
+    ? {
+      cameras: await fitDuelCameras(reference, execResult.mesh, renderTimeoutMs(true)),
+      lighting: 'neutral',
+      imgSize: 360,
+      timeoutMs: renderTimeoutMs(true),
+    }
+    : parseQuery(req.url, req.headers['x-render-purpose'] === 'final');
   const tRender = performance.now();
   const images = await renderViews(source, options, () => res.destroyed);
   const renderMs = (performance.now() - tRender).toFixed(1);
@@ -174,8 +184,7 @@ async function handleRender(req, res) {
 
 async function handleRenderGrid(req, res) {
   const t0 = performance.now();
-  const body = await readBody(req);
-  const source = await getSource(body);
+  const source = await getSource(JSON.parse(await readBody(req)));
 
   const tStatic = performance.now();
   const staticResult = staticValidate(source);
@@ -220,8 +229,8 @@ export const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (req.method === 'POST' && pathname === '/render') {
-      await handleRender(req, res);
+    if (req.method === 'POST' && (pathname === '/render' || pathname === '/render/duel')) {
+      await handleRender(req, res, pathname === '/render/duel');
       return;
     }
 

@@ -96,7 +96,7 @@ class Runner:
 
 
 @pytest.fixture
-def scenario(settings, tmp_path):
+def scenario(settings):
     hotkey = Keypair.create_from_uri("//Alice").ss58_address
     images = {"chair": b"chair", "lamp": b"lamp"}
     leader = LeaderEntry(hotkey=hotkey, repo="test/incumbent", commit="b" * 40, weight=1, effective_block=1)
@@ -140,7 +140,7 @@ def scenario(settings, tmp_path):
         state["index_reads"] += 1
         return httpx.Response(200, json=state["saved"])
 
-    credentials = CredentialManager(tmp_path, "fixture-codex", load=lambda _: access(time.time() + 86400))
+    credentials = CredentialManager(settings.codex_home, "fixture-codex", load=lambda _: access(time.time() + 86400))
     http = httpx.AsyncClient(transport=httpx.MockTransport(request))
     dependencies = Dependencies(git, runner, credentials, SavedResults(http, settings.cdn_url), head, hotkey)
     controller = RoundRunner(dependencies, settings, GracefulShutdown())

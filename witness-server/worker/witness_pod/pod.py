@@ -774,14 +774,11 @@ def main() -> None:
     signal.signal(signal.SIGINT, lambda *_: runtime.drain())
     tls, runtime.certificate = pod_context(runtime.spool.parent / "tls")
     artifact_store = None
-    embedding_revision = os.environ.get("DINOV3_REVISION", "")
     if inputs.save_submissions:
         from subnet_common.competition.generations import MAX_GENERATIONS_BYTES
 
         if os.environ.get("WITNESS_RENDERER_ENABLED") != "1":
             raise ValueError("Artifact storage requires the packaged renderer")
-        if not embedding_revision:
-            raise ValueError("Final saving requires DINOV3_REVISION")
         artifact_store = ArtifactRepository(
             artifacts, runtime.scope,
             index=R2StateStore(artifacts.client, artifacts.bucket, max_bytes=MAX_GENERATIONS_BYTES),
@@ -799,10 +796,7 @@ def main() -> None:
     async def serve() -> None:
         from .results import ResultSaver
 
-        result_saver = (
-            ResultSaver(artifact_store, "http://127.0.0.1:8002", embedding_revision, os.environ.get("HF_TOKEN"))
-            if artifact_store is not None else None
-        )
+        result_saver = ResultSaver(artifact_store, "http://127.0.0.1:8002") if artifact_store is not None else None
         service = Witness(
             runtime, evidence.url, artifacts=artifact_store, result_saver=result_saver, prompt_url=artifacts.url,
             render_cache=render_cache,

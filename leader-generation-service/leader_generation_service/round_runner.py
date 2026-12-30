@@ -4,10 +4,12 @@ import time
 from typing import TYPE_CHECKING, Protocol
 
 from loguru import logger
+from pod_gateway.runpod import CreateUnknown
 from subnet_common.competition.config import require_competition_config
 from subnet_common.competition.schedule import require_schedule
 from subnet_common.competition.state import RoundStage, require_state
 from subnet_common.graceful_shutdown import GracefulShutdown
+from subnet_common.subscription import generation_claim
 from subnet_common.witness.models import Pod
 
 from .credentials import ACCESS_TOKEN_MARGIN_SECONDS, AccessCredentials
@@ -34,15 +36,22 @@ class RoundRunner:
         shutdown: GracefulShutdown,
     ) -> None:
         self.dependencies, self.settings, self.shutdown = dependencies, settings, shutdown
+        self._claim = generation_claim(settings.codex_home)
         self.round_number: int | None = None
         self.pod: Pod | None = None
         self.completed_prompts = 0
         self.last_progress_at = 0.0
         self.progress_warning_sent = False
 
+    async def startup_cleanup(self) -> None:
+        await self.dependencies.runner.cleanup()
+        if not self.shutdown.should_stop:
+            self._claim.unlink(missing_ok=True)
+
     async def stop(self) -> None:
         if self.pod is not None:
             await self.dependencies.runner.terminate(self.pod)
+            self._claim.unlink()
             self.pod = None
 
     async def select_round(self, number: int) -> None:
@@ -118,16 +127,27 @@ class RoundRunner:
             return
         min_validity_seconds = max(0, generation_minutes) * 60 + ACCESS_TOKEN_MARGIN_SECONDS
         logger.info("Round {} checking subscription credentials", number)
-        credentials = await self.dependencies.credentials.current(min_validity_seconds=min_validity_seconds)
-        if self.shutdown.should_stop:
+        async with self.dependencies.credentials.for_generation(min_validity_seconds) as credentials:
+            if self.shutdown.should_stop:
+                return
+            if not await self._can_start(number, ref, deadline):
+                logger.info("Round {} no longer eligible for a generation pod", number)
+                return
+            if self.shutdown.should_stop:
+                return
+            # The Pod may receive the token even if the controller never receives a reply.
+            self._claim.touch(exist_ok=False)
+        try:
+            self.pod = await self.dependencies.runner.start(
+                number, self.dependencies.hotkey, credentials, min_validity_seconds=min_validity_seconds
+            )
+        except CreateUnknown:
+            raise
+        except Exception:
+            self._claim.unlink()
+            raise
+        if self.pod is None:
+            self._claim.unlink()
             return
-        if not await self._can_start(number, ref, deadline):
-            logger.info("Round {} no longer eligible for a generation pod", number)
-            return
-        if self.shutdown.should_stop:
-            return
-        self.pod = await self.dependencies.runner.start(
-            number, self.dependencies.hotkey, credentials, min_validity_seconds=min_validity_seconds
-        )
         self.last_progress_at = time.time()
         self.progress_warning_sent = False

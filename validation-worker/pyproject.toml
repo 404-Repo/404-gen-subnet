@@ -13,6 +13,8 @@ loguru = "0.7.3"
 aiofiles = "25.1.0"
 httpx = "0.28.1"
 boto3 = "1.40.61"
+numpy = "^2.2.1"
+pillow = "^11.1.0"
 
 bittensor-wallet = "4.1.0"
 xxhash = "4.0.1"

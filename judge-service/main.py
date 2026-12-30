@@ -4,6 +4,7 @@ from datetime import datetime
 
 from loguru import logger
 from subnet_common.graceful_shutdown import GracefulShutdown
+from subnet_common.subscription import SubscriptionBusy
 from subnet_common.utils import calculate_wait_time, format_duration
 
 from judge_service.discord import DiscordNotifier, NullDiscordNotifier, WebhookDiscordNotifier
@@ -24,6 +25,7 @@ def setup_logging(log_level: str) -> None:
         "| <cyan>{name}</cyan>:<cyan>{function}</cyan> - <level>{message}</level>",
         level=log_level,
         colorize=True,
+        diagnose=False,
     )
 
 
@@ -45,6 +47,10 @@ async def main() -> None:
             next_stage_eta = await run_judge_iteration(settings=settings, shutdown=shutdown, discord=discord)
         except asyncio.CancelledError:
             break
+        except SubscriptionBusy as error:
+            logger.info("Deferring judging. {}", error)
+            await shutdown.wait(timeout=settings.min_check_state_interval_seconds)
+            continue
         except Exception as e:
             logger.exception(f"Judge cycle failed with {e}")
             await discord.notify_cycle_error(e)

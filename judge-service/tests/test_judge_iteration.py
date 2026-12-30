@@ -26,7 +26,7 @@ async def test_non_duels_stage_is_noop(settings: Settings, stage: RoundStage) ->
 
     with patch("judge_service.judge_iteration.RoundRunner") as mock_runner_cls:
         await judge_iteration(
-            git=git, openai=AsyncMock(), settings=settings, shutdown=GracefulShutdown(), discord=NULL_DISCORD_NOTIFIER
+            git=git, judge=AsyncMock(), settings=settings, shutdown=GracefulShutdown(), discord=NULL_DISCORD_NOTIFIER
         )
 
     mock_runner_cls.create.assert_not_called()
@@ -45,7 +45,7 @@ async def test_duels_stage_creates_and_runs_round_runner(settings: Settings) -> 
         mock_runner_cls.create = mock_create
         shutdown = GracefulShutdown()
         await judge_iteration(
-            git=git, openai=AsyncMock(), settings=settings, shutdown=shutdown, discord=NULL_DISCORD_NOTIFIER
+            git=git, judge=AsyncMock(), settings=settings, shutdown=shutdown, discord=NULL_DISCORD_NOTIFIER
         )
 
     mock_create.assert_called_once()

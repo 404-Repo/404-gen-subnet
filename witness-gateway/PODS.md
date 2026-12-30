@@ -116,8 +116,8 @@ authenticated `GET /v1/artifacts/context` endpoint. `submission_commit` is null
 when no commit is configured for the assigned miner; it does not authorize saving.
 Preview requests supply source and preview options without creating stored
 artifacts. After `generate` returns, the runner submits its JavaScript or `None`
-with the prompt hash and optional seed. The Pod makes the fixed final renders and supplies
-the round in storage paths. The SDK recovers retained model responses and
+with the prompt hash and optional seed. The Pod saves the fixed and prompt-fitted views
+and supplies the round in storage paths. The SDK recovers retained model responses and
 submitted prompt identities from the authenticated Pod without generated local
 recovery files. Configuration, credentials, wallet material and proof parameters
 remain caller-provided inputs.
@@ -129,8 +129,9 @@ Live execution runners await `AsyncWitnessClient.submit(image, source)` after ge
 `POST /v1/submissions` accepts `generation.prompt_sha256`, `source` (JavaScript or
 null), and the base64 `prompt_image` for JavaScript. An omitted `generation.seed`
 uses the assigned Pod's configured round seed. Legacy callers may still supply
-it; a mismatched seed is rejected. The route retains prompt admission, final
-judging renders, embeddings, identical-result reuse and conflicting-result errors.
+it. The Pod rejects mismatched seeds and conflicting results. After prompt
+admission it saves the source, `grid.png` and `view.webp` for a successful
+submission. Identical retries reuse the saved result.
 `GET /v1/submissions` returns `{"submissions": {"<prompt_id>": <result>}}`
 from the assigned miner's durable result index for that Pod's round. The Pod's
 frozen `prompt_ids` mapping resolves image SHA256 hashes to the official filename
@@ -514,9 +515,8 @@ docker build --platform linux/amd64 --target production \
 The `gateway` target runs `gateway` by default and also supports `revivor`,
 `certs` and `publish-pricing`. It retains the TLS, membership and storage
 dependencies, shared contracts and matching public verification key.
-Pillow handles competition prompt images;
-the image excludes Chromium, the renderer runtime, Torch, torchvision and
-Transformers. The independent revivor still requires access to
+Pillow handles competition prompt images. The worker image contains Chromium
+and the renderer runtime. The independent revivor still requires access to
 the host's Caddy executable, admin endpoint, CA file and writable configuration.
 
 The `production` target starts `python -m witness_pod`. It contains the matching
@@ -658,8 +658,7 @@ immutable digests in [deploy/revivor.env.example](deploy/revivor.env.example):
 `WITNESS_GATEWAY_IMAGE` selects the gateway for creation and revival;
 `WITNESS_IMAGE` selects miner witness Pods. Both pins are required and are
 forwarded to replacement gateways. There is no fallback between image roles.
-`WITNESS_IMAGE` pins the Pod and its packaged renderer. Retain the approved
-embedding-model revision for final-result saving.
+`WITNESS_IMAGE` pins the Pod and its packaged renderer.
 
 Prepare the revivor source, dependencies and private configuration offline.
 Perform these steps only at the approved rollout:
@@ -674,9 +673,8 @@ Perform these steps only at the approved rollout:
 
 Building these images does not change running Pods or pins.
 
-Set the actual
-competition repository and branch, embedding revision, canonical operator hotkey, capacity limits, keys and
-HTTPS origin. Keep the deployment namespace/master key stable for the round.
+Set the competition repository and branch, canonical operator hotkey, capacity
+limits, keys and HTTPS origin. Keep the deployment namespace/master key stable for the round.
 Workers use the deployment's [shared model table](README.md#model-table), which
 must be published before starting them. Model additions do not change Pod image
 digests or allocation fingerprints. Images must use digests.

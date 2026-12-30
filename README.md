@@ -103,11 +103,10 @@ FINALIZING ──► OPEN ──► MINER_GENERATION ──► COLLECTING ──
 | `submission-collector` | Monitors the round schedule, collects miner submissions, and records generated and submitted results. Owns OPEN, MINER_GENERATION, and COLLECTING stages. |
 | `render-service-js` | Renders miner Three.js submissions to multi-view PNG images via headless Chromium with WebGL. |
 | `miner-reference` | Miner guide, token budgets, a Three.js validator, examples and local tools. |
-| `judge-service` | Runs VLM-based pairwise duels, requests verification for winners, selects the round winner. Owns the DUELS stage. |
+| [`judge-service`](judge-service/README.md) | Runs pairwise Astra high duels through a Codex subscription, requests verification for winners and selects the round winner. Owns the DUELS stage. |
 | [`validation-service`](validation-service/README.md) | Schedules candidate validation on replay Pods and publishes terminal validation verdicts. |
 | [`validation-worker`](validation-worker/README.md) | Replays candidate submissions on validation Pods and verifies witness evidence, outputs and budgets. |
 | `round-manager` | Updates the global leader, creates new rounds with schedules, decides when the competition ends. Owns the FINALIZING stage. |
-| `vllm` | External vLLM instance hosting the vision-language model for pairwise comparisons. |
 
 ## State Files
 
@@ -180,7 +179,7 @@ When a leader successfully defends, their weight decays (down to a floor). New w
 ## Storage
 
 - **Git repository**: All state files and competition history
-- **R2 (Cloudflare)**: Miner submissions and rendered PNG previews
+- **R2 (Cloudflare)**: Miner submissions, PNG previews and WebP duel sheets
 
 ## Development
 
@@ -196,7 +195,5 @@ poetry poe lint
 
 The provided code is MIT-licensed (see [LICENSE](./LICENSE)).
 
-The deployed system additionally depends on third-party AI models with their own
-licenses — most notably **DINOv3** (Meta, gated, requires accepting Meta's license
-terms and supplying `HF_TOKEN`) and **GLM-4.6V-Flash** (Zhipu AI / Z.ai). See
-[NOTICE.md](./NOTICE.md) for attributions, citations, and operator obligations.
+Judging uses **GPT-6.3 Astra** through a Codex subscription. See
+[NOTICE.md](./NOTICE.md) for attributions and operator obligations.

@@ -75,6 +75,7 @@ miner-reference/miner_reference/**
 !render-service-js/native/
 render-service-js/native/**
 !render-service-js/native/*.c
+!render-service-js/native/fit-camera.cpp
 
 !renderer-client/
 renderer-client/**
@@ -89,8 +90,6 @@ shared/**
 !shared/subnet_common/
 shared/subnet_common/**
 !shared/subnet_common/__init__.py
-!shared/subnet_common/embeddings.py
-!shared/subnet_common/render.py
 !shared/subnet_common/github.py
 !shared/subnet_common/git_batcher.py
 !shared/subnet_common/competition/

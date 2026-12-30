@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -7,7 +9,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         case_sensitive=False,
-        extra="ignore",  # tolerate shared-lib env vars (HF_TOKEN etc.) we don't model here
+        extra="ignore",
     )
 
     github_token: SecretStr = Field(..., alias="GITHUB_TOKEN", description="GitHub personal access token")
@@ -21,6 +23,7 @@ class Settings(BaseSettings):
     min_check_state_interval_seconds: int = Field(
         default=120,
         alias="MIN_CHECK_STATE_INTERVAL",
+        gt=0,
         description="Minimum interval between competition stage checks in seconds",
     )
     max_check_state_interval_seconds: int = Field(
@@ -29,29 +32,11 @@ class Settings(BaseSettings):
         description="Maximum interval between competition stage checks in seconds",
     )
 
-    openai_base_url: str = Field(
-        default="http://localhost:8000", alias="OPENAI_BASE_URL", description="VLLM server with the judge LLM"
-    )
-
-    openai_api_key: SecretStr = Field(..., alias="OPENAI_API_KEY", description="VLLM server API key")
-
-    openai_timeout_seconds: int = Field(
-        default=120,
-        alias="OPENAI_TIMEOUT",
-        description=(
-            "Per-request timeout to the VLM server (seconds). At ~50 tok/s generation a "
-            "1024-token response is ~22s; pad generously for stages that retry on parse failure."
-        ),
-    )
-
+    codex_home: Path = Field(alias="LEADER_CODEX_HOME", description="Shared file-backed Codex login directory")
+    codex: str = Field(default="codex", alias="CODEX", description="Codex executable for subscription refresh")
+    openai_timeout_seconds: int = Field(default=240, alias="OPENAI_TIMEOUT", gt=0)
     max_concurrent_vlm_calls: int = Field(
-        default=32,
-        alias="MAX_CONCURRENT_VLM_CALLS",
-        description=(
-            "Backstop cap on a duel's in-flight VLM calls. Duels run strictly one at a "
-            "time (each duel's images stay hot in vLLM's prefix cache); within a duel the "
-            "stages fan out up to ~8 calls at once, so this should sit above that."
-        ),
+        default=8, alias="MAX_CONCURRENT_VLM_CALLS", ge=1, le=8, description="Concurrent single-duel Astra requests"
     )
 
     pause_on_stage_end: bool = Field(
@@ -64,7 +49,7 @@ class Settings(BaseSettings):
 
     log_level: str = Field(default="DEBUG", alias="LOG_LEVEL", description="Logging level")
 
-    @field_validator("openai_base_url")
+    @field_validator("codex_home")
     @classmethod
-    def normalize_url(cls, v: str) -> str:
-        return v.rstrip("/")
+    def absolute_path(cls, value: Path) -> Path:
+        return value.expanduser().resolve()
